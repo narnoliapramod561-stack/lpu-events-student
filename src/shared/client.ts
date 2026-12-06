@@ -63,18 +63,7 @@ export class LpuEventsClient {
         this.invalidateClientCache();
       });
 
-      // Realtime cross-origin cache invalidation channel: connect for immediate sync
-      try {
-        this._syncChan = this.supabase.channel('public:events-sync');
-        this._syncChan
-          .on('broadcast', { event: 'cache-bust' }, (payload: any) => {
-            this.invalidateClientCache();
-            window.dispatchEvent(new CustomEvent('lpu:cache-invalidated', { detail: payload?.payload || payload }));
-          })
-          .subscribe();
-      } catch {
-        // Non-blocking
-      }
+      // Anonymous student visitors rely on R2 manifest polling + Edge SWR (zero Supabase Realtime connections)
     }
   }
 
@@ -1026,7 +1015,6 @@ export class LpuEventsClient {
       featured: 0,
       carousel: 0,
       settings: 0,
-      ads: 0,
     };
     for (const r of rows as ResourceVersionItem[]) {
       if (r.resource in map) {

@@ -3,14 +3,11 @@ import { Calendar, Clock, MapPin, SearchX, RefreshCw, ArrowRight } from "lucide-
 import { 
   EventFeedItem, 
   formatEventDateRange,
-  formatEventTime,
-  MasterAdsPlacementManifest,
-  interleaveGridAds
+  formatEventTime
 } from "@lpu-events/shared";
 import { getEventImage } from "../utils/images";
 import { resolveDefaultEventImage } from "../shared/images/defaults";
 import { ProgressiveImage } from "./ProgressiveImage";
-import { AdGridCard } from "./ads/AdGridCard";
 
 export const EventCardComponent = ({
   event,
@@ -141,8 +138,14 @@ export const EventCardComponent = ({
           </div>
         </div>
 
+        {/* Optical Etched Glass Divider */}
+        <div className="mt-3 sm:mt-auto mb-3.5 relative h-[2px] w-full" aria-hidden="true">
+          <div className="h-px w-full bg-gradient-to-r from-transparent via-slate-900/15 to-transparent dark:via-white/20" />
+          <div className="h-px w-full bg-gradient-to-r from-transparent via-white/90 to-transparent dark:via-white/[0.06]" />
+        </div>
+
         {/* Footer: View Details CTA & Club Name */}
-        <div className="flex justify-between items-center pt-3.5 border-t border-gray-200/60 dark:border-white/[0.08] mt-3 sm:mt-auto gap-2">
+        <div className="flex justify-between items-center gap-2">
           <div className="flex flex-col min-w-0 flex-1">
             <span className="text-xs font-semibold text-gray-600 dark:text-neutral-300 font-heading leading-tight line-clamp-2 break-words">
               By <span className="font-bold text-gray-900 dark:text-white">{event.organizations?.name || "LPU Club"}</span>
@@ -224,8 +227,6 @@ export const EventGridComponent = ({
   onSelectEvent,
   title = "Event Hub",
   searchQuery = "",
-  adsManifest,
-  isSearchingOrFiltering = false,
 }: {
   events: EventFeedItem[];
   loading: boolean;
@@ -233,12 +234,7 @@ export const EventGridComponent = ({
   onSelectEvent: (id: string, name?: string) => void;
   title?: string;
   searchQuery?: string;
-  adsManifest?: MasterAdsPlacementManifest | null;
-  isSearchingOrFiltering?: boolean;
 }) => {
-  const feedItems = React.useMemo(() => {
-    return interleaveGridAds(events || [], adsManifest, isSearchingOrFiltering);
-  }, [events, adsManifest, isSearchingOrFiltering]);
 
   if (loading) {
     return (
@@ -326,27 +322,14 @@ export const EventGridComponent = ({
       </div>
 
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4.5 sm:gap-6 lg:gap-8">
-        {feedItems.map((item, index) => {
-          if (item.is_ad && item.ad) {
-            return (
-              <AdGridCard
-                key={`grid-ad-${item.ad.id}-${index}`}
-                ad={item.ad}
-              />
-            );
-          }
-          if (item.event) {
-            return (
-              <EventCard
-                key={item.event.id}
-                event={item.event}
-                onSelect={onSelectEvent}
-                idx={index}
-              />
-            );
-          }
-          return null;
-        })}
+        {(events || []).map((event, index) => (
+          <EventCard
+            key={event.id}
+            event={event}
+            onSelect={onSelectEvent}
+            idx={index}
+          />
+        ))}
       </div>
     </section>
   );

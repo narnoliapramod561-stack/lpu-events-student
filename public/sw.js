@@ -11,9 +11,9 @@
  *  5. Reduces edge requests by up to 40% during campus mega-fests.
  */
 
-const STATIC_CACHE = 'lpu-static-v2';
-const API_TAXONOMY_CACHE = 'lpu-taxonomies-v2';
-const DYNAMIC_CACHE = 'lpu-dynamic-v2';
+const STATIC_CACHE = 'lpu-static-v3';
+const API_TAXONOMY_CACHE = 'lpu-taxonomies-v3';
+const DYNAMIC_CACHE = 'lpu-dynamic-v3';
 
 const STATIC_PRECACHE_URLS = [
   '/',
@@ -49,13 +49,24 @@ self.addEventListener('activate', (event) => {
   );
 });
 
-// Helper: Check if request is for static assets
+// Helper: Check if request is a mutable snapshot pointer (MUST NEVER be Cache-First)
+function isMutablePointer(url) {
+  return (
+    url.pathname === '/public-content/manifest.json' ||
+    url.pathname.endsWith('/manifest.json')
+  );
+}
+
+// Helper: Check if request is for immutable static assets, hashed bundles, or revisioned snapshots
 function isStaticAsset(url) {
+  if (isMutablePointer(url)) {
+    return false;
+  }
   return (
     url.pathname.startsWith('/assets/') ||
     url.pathname.startsWith('/defaults/') ||
-    /\.(js|css|webp|png|jpe?g|svg|woff2?|ico)$/i.test(url.pathname) ||
-    url.hostname === 'images.lpuevents.live'
+    url.pathname.startsWith('/public-content/revisions/') ||
+    /\.(js|css|webp|png|jpe?g|svg|avif|woff2?|ico)$/i.test(url.pathname)
   );
 }
 
@@ -88,6 +99,31 @@ self.addEventListener('fetch', (event) => {
   }
 
   const url = new URL(req.url);
+
+  // 0. Mutable Snapshot Pointers: Network-First (Never Cache-First)
+  if (isMutablePointer(url)) {
+    event.respondWith(
+      caches.open(DYNAMIC_CACHE).then(async (cache) => {
+        try {
+          const fresh = await fetch(req, { cache: 'no-cache' });
+          if (fresh && fresh.status === 200) {
+            cache.put(req, fresh.clone());
+          }
+          return fresh;
+        } catch {
+          const cached = await cache.match(req);
+          if (cached) {
+            return cached;
+          }
+          return new Response(JSON.stringify({ error: 'Network timeout, offline mode active' }), {
+            status: 503,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+      })
+    );
+    return;
+  }
 
   // 1. Static Assets & Images: Cache-First (Instant Sub-1ms delivery from CacheStorage)
   if (isStaticAsset(url)) {

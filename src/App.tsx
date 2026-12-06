@@ -8,7 +8,6 @@ import { SplashScreen } from "./components/SplashScreen";
 
 import { CategoryFilter } from "./components/CategoryFilter";
 import { HappeningTodaySlider } from "./components/HappeningTodaySlider";
-import { PanoramicBannerAd } from "./components/ads/PanoramicBannerAd";
 import { PullToRefresh } from "./components/PullToRefresh";
 const EventDetailsView = lazy(() => import("./components/EventDetailsView").then(m => ({ default: m.EventDetailsView })));
 const AboutUsView = lazy(() => import("./components/AboutUsView").then(m => ({ default: m.AboutUsView })));
@@ -37,9 +36,7 @@ import {
   registerMediaAssets,
   reportHandledError,
   SnapshotClient,
-  catalogueEventToFeedItem,
-  MasterAdsPlacementManifest,
-  interleaveCarouselAds
+  catalogueEventToFeedItem
 } from "@lpu-events/shared";
 
 export type StudentRoute = 'home' | 'about' | 'privacy' | 'terms' | 'contact' | 'event-details';
@@ -240,9 +237,6 @@ export default function App() {
         !isEventFinished(evt, now)
     );
   });
-  const [adsManifest, setAdsManifest] = useState<MasterAdsPlacementManifest | null>(() => {
-    return initialBundle?.ads_manifest || null;
-  });
   const [happeningTodayConfig, setHappeningTodayConfig] = useState<HappeningTodayConfig | null>(() => {
     if (initialBundle?.settings && Array.isArray(initialBundle.settings)) {
       const htSetting = initialBundle.settings.find((s: any) => s.key === "happening_today_config");
@@ -328,14 +322,6 @@ export default function App() {
 
   const [announcementDismissed, setAnnouncementDismissed] = useState(false);
 
-  const activeHeroStripAd = useMemo(() => {
-    if (!adsManifest?.hero_strip?.is_enabled || !adsManifest.hero_strip.selected_ad_id) return null;
-    return adsManifest.ads?.[adsManifest.hero_strip.selected_ad_id] || null;
-  }, [adsManifest]);
-
-  const interleavedCarouselSlides = useMemo(() => {
-    return interleaveCarouselAds(carouselSlides, adsManifest);
-  }, [carouselSlides, adsManifest]);
   const allAvailableEvents = useMemo(() => {
     const map = new Map<string, EventFeedItem>();
     [...events, ...featuredEvents, ...trendingEvents, ...happeningTodayEvents].forEach(evt => {
@@ -381,7 +367,7 @@ export default function App() {
         home: 'LPU Events — Discover Campus Events, Clubs & Festivities',
         about: 'About Us — LPU Events',
         contact: 'Contact Us — LPU Events Support',
-        privacy: 'Privacy Policy & AdSense Disclosures — LPU Events',
+        privacy: 'Privacy Policy — LPU Events',
         terms: 'Terms of Service — LPU Events',
       };
       document.title = titles[route] || 'LPU Events — Student Website';
@@ -558,22 +544,14 @@ export default function App() {
       }
 
       try {
-        const [homepageSnapshot, catalogueSnapshot, adsSnapshot] = await Promise.all([
-          publicSnapshotClient.getHomepageSnapshot(forceFresh),
-          publicSnapshotClient.getEventsCatalogueSnapshot(forceFresh),
-          publicSnapshotClient.getAdsManifest(forceFresh),
-        ]);
+        const { homepage: homepageSnapshot, catalogue: catalogueSnapshot } =
+          await publicSnapshotClient.getHomepageAndCatalogueSnapshots(forceFresh);
         if (
           homepageSnapshot &&
           catalogueSnapshot
         ) {
           bundle = homepageSnapshot;
           catalogueEvents = catalogueSnapshot.map(catalogueEventToFeedItem);
-        }
-        if (adsSnapshot) {
-          setAdsManifest(adsSnapshot);
-        } else if (homepageSnapshot?.ads_manifest) {
-          setAdsManifest(homepageSnapshot.ads_manifest);
         }
       } catch (snapshotError) {
         reportHandledError(snapshotError, { source: 'StudentApp:loadAllData:snapshot' });
@@ -704,9 +682,6 @@ export default function App() {
 
       // Happening Today events & initial Event Hub feed populated directly from homepage bundle
       if (bundle.events) {
-        if (bundle.ads_manifest) {
-          setAdsManifest(bundle.ads_manifest);
-        }
         const now = new Date();
         const published = bundle.events.filter((evt: any) => evt.status === 'PUBLISHED' && !evt.deleted_at);
         const normalized = normalizeEventDates(published);
@@ -875,6 +850,9 @@ export default function App() {
 
     // Periodic lightweight background version handshake to auto-detect Super Admin changes without reload
     const backgroundHandshakeTimer = setInterval(async () => {
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') {
+        return;
+      }
       try {
         const manifest = await publicSnapshotClient.getManifest();
         const currentRev = manifest?.revision || manifest?.active_revision || null;
@@ -921,7 +899,6 @@ export default function App() {
           setTrendingEvents(normalizeEventDates(valid));
         }
         if (data.carousel) setCarouselSlides(data.carousel);
-        if (data.ads_manifest) setAdsManifest(data.ads_manifest);
         if (data.events) {
           const now = new Date();
           const published = data.events.filter((evt: any) => evt.status === 'PUBLISHED' && !evt.deleted_at);
@@ -1371,24 +1348,10 @@ export default function App() {
                     <div className={searchQuery.trim().length >= 2 ? "hidden" : "contents"}>
                       {/* Top Hero Carousel */}
                       <HeroCarousel
-                        carouselItems={interleavedCarouselSlides}
+                        carouselItems={carouselSlides}
                         allEvents={allAvailableEvents}
                         onSelectEvent={handleSelectEvent}
                       />
-
-                      {/* 8:1 Panoramic Hero Ribbon Ad */}
-                      {activeHeroStripAd && (
-                        <div className="w-full my-4 sm:my-6">
-                          <PanoramicBannerAd
-                            adId={activeHeroStripAd.id}
-                            imageUrl={activeHeroStripAd.image_url}
-                            redirectUrl={activeHeroStripAd.redirect_url}
-                            title={activeHeroStripAd.name}
-                            ctaText={activeHeroStripAd.cta_text}
-                            badgeText={activeHeroStripAd.badge_text}
-                          />
-                        </div>
-                      )}
 
                       {/* Lower Content: Skeletons during initial load, otherwise live modules */}
                       {appLoading ? (
@@ -1440,7 +1403,6 @@ export default function App() {
                           <HappeningTodaySlider
                             events={happeningTodayEvents}
                             config={happeningTodayConfig}
-                            adsManifest={adsManifest}
                             onSelectEvent={handleSelectEvent}
                           />
 
@@ -1481,8 +1443,6 @@ export default function App() {
                               : "Event Hub"
                         }
                         searchQuery={searchQuery.trim()}
-                        adsManifest={adsManifest}
-                        isSearchingOrFiltering={isSearching || isTrendingActive || isCategoriesActive || selectedPricingType !== 'ALL' || activeScheduleFilter !== 'all' || Boolean(selectedDate)}
                       />
 
                       {/* Show More upcoming events */}

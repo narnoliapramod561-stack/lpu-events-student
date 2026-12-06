@@ -1332,7 +1332,6 @@ async function handleHomepage(origin: string, env: Env, ctx: ExecutionContext, r
       trendingRes,
       settingsRes,
       eventsRes,
-      adsRes,
     ] = await Promise.all([
       fetchFromSupabaseCoalesced(
         `categories?select=${encodeURIComponent(PROJECTIONS.categories)}&is_active=eq.true&order=sort_order.asc&subcategories.order=sort_order.asc`,
@@ -1358,7 +1357,6 @@ async function handleHomepage(origin: string, env: Env, ctx: ExecutionContext, r
         `events?select=${encodeURIComponent(PROJECTIONS.eventFeed)}&status=eq.PUBLISHED&end_at=gte.${nowIso}&order=start_at.asc&limit=100&offset=0`,
         'GET', undefined, env
       ),
-      fetchFromSupabase('rpc/get_ads_manifest_bundle', 'POST', {}, env).catch(() => ({ ok: false, data: null })),
     ]);
 
     if (!categoriesRes.ok || !eventsRes.ok) {
@@ -1419,7 +1417,6 @@ async function handleHomepage(origin: string, env: Env, ctx: ExecutionContext, r
         trending,
         settings: settingsRes.ok ? settingsRes.data : [],
         events: eventsRes.data,
-        ads_manifest: adsRes?.ok ? adsRes.data : null,
       },
     };
   }, ctx, request);
@@ -1468,10 +1465,6 @@ function getInvalidationUrls(origin: string, tags: string[]): string[] {
     }
     if (tag === 'settings') {
       urls.add(buildCacheKey(origin, '/api/public/settings', {}));
-      urls.add(buildCacheKey(origin, '/api/public/homepage', {}));
-    }
-    if (tag === 'ads') {
-      urls.add(buildCacheKey(origin, '/api/public/ads-manifest', {}));
       urls.add(buildCacheKey(origin, '/api/public/homepage', {}));
     }
 
@@ -1548,6 +1541,10 @@ async function handleInvalidation(
     currentCacheVersion = Date.now();
     lastRefreshTimestamps.clear();
     inFlightRequests.clear();
+    cachedR2HomepageSnapshot = null;
+    cachedR2HomepageSnapshotTs = 0;
+    cachedHomepageHtmlText = null;
+    cachedHomepageHtmlTimestamp = 0;
 
     for (const urlStr of targetUrls) {
       const req = new Request(urlStr, { method: 'GET' });
@@ -3645,21 +3642,6 @@ export default {
           // ─── Public Content Snapshot Proxy (Delivers live R2 / Supabase snapshots in dev and edge) ──────
           if (url.pathname.startsWith('/public-content/')) {
             try {
-              // Always serve real-time ads manifest directly from Supabase RPC to reflect admin controls instantly
-              if (url.pathname.endsWith('/ads-manifest.json')) {
-                const adsRes = await fetchFromSupabase('rpc/get_ads_manifest_bundle', 'POST', {}, env).catch(() => ({ ok: false, data: null }));
-                if (adsRes.ok && adsRes.data) {
-                  return new Response(JSON.stringify(adsRes.data), {
-                    status: 200,
-                    headers: {
-                      'Content-Type': 'application/json; charset=utf-8',
-                      'Cache-Control': 'no-cache, no-store, must-revalidate',
-                      'Access-Control-Allow-Origin': '*',
-                    },
-                  });
-                }
-              }
-
               const r2Url = `https://images.lpuevents.live${url.pathname}`;
               const r2Res = await fetch(r2Url, {
                 headers: { 'Accept': 'application/json' },
@@ -4119,17 +4101,6 @@ export default {
         }
 
         // ─── Public API Routes ─────────────────────────────────────────────
-
-        if (url.pathname === '/api/public/ads-manifest') {
-          const cacheKeyUrl = buildCacheKey(origin, '/api/public/ads-manifest', {});
-          return handleCachedEndpoint(cacheKeyUrl, 'ads', async () => {
-            const adsRes = await fetchFromSupabase('rpc/get_ads_manifest_bundle', 'POST', {}, env).catch(() => ({ ok: false, data: null }));
-            if (!adsRes.ok || !adsRes.data) {
-              return { ok: false, status: 502, data: { message: 'Failed to fetch ads manifest' } };
-            }
-            return { ok: true, status: 200, data: adsRes.data };
-          }, ctx, request);
-        }
 
         if (url.pathname === '/api/public/image-proxy') {
           return handleImageProxy(request, env, ctx);

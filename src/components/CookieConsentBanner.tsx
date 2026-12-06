@@ -59,10 +59,10 @@ export const CookieConsentBanner: React.FC<CookieConsentBannerProps> = ({ onNavi
           </div>
           <div className="flex-1">
             <p className="font-heading font-black text-xs sm:text-sm text-gray-900 dark:text-white">
-              Cookie & Ad Privacy Notice
+              Cookie &amp; Privacy Notice
             </p>
             <p className="text-[11px] sm:text-xs text-gray-600 dark:text-zinc-300 leading-relaxed mt-0.5 break-safe">
-              We and third-party partners (like Google AdSense) use cookies to personalize content, deliver relevant campus ads, and analyze traffic. Review our{" "}
+              We use essential cookies and analytics to personalize content and improve your campus event discovery experience. Review our{" "}
               <button
                 type="button"
                 onClick={onNavigatePrivacy}

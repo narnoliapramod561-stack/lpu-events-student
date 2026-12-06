@@ -6,21 +6,15 @@ import {
   EventFeedItem,
   HappeningTodayConfig,
   resolveDefaultEventImage,
-  formatEventTime,
-  MasterAdsPlacementManifest,
-  AdEntity,
-  interleaveReelAds,
-  trackAdClick,
-  trackAdImpression
+  formatEventTime
 } from "@lpu-events/shared";
 import { getEventImage } from "../utils/images";
 import { ProgressiveImage } from "./ProgressiveImage";
 
 export interface HappeningTodaySlideItem {
-  type: "event" | "ad";
+  type: "event";
   id: string;
   eventId?: string | null;
-  adEntity?: AdEntity;
   title: string;
   description?: string;
   image: string;
@@ -38,7 +32,6 @@ export interface HappeningTodaySlideItem {
 export interface HappeningTodaySliderProps {
   events: EventFeedItem[];
   config?: HappeningTodayConfig | null;
-  adsManifest?: MasterAdsPlacementManifest | null;
   onSelectEvent: (id: string, name?: string) => void;
 }
 
@@ -46,48 +39,9 @@ const HappeningTodaySlideCard: React.FC<{
   slide: HappeningTodaySlideItem;
   onClick: () => void;
   children: React.ReactNode;
-}> = ({ slide, onClick, children }) => {
-  const cardRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    const el = cardRef.current;
-    if (!el || typeof IntersectionObserver === "undefined" || slide.type !== "ad" || !slide.adEntity) return;
-
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    const observer = new IntersectionObserver(
-      (entries) => {
-        const entry = entries[0];
-        if (entry && entry.isIntersecting) {
-          timer = setTimeout(() => {
-            if (slide.adEntity) {
-              trackAdImpression({
-                ad_id: slide.adEntity.id,
-                format: slide.adEntity.format,
-                placement: "HAPPENING_TODAY",
-                sponsor_name: slide.adEntity.sponsor_name,
-                creative_url: slide.image,
-                redirect_url: slide.ctaUrl || undefined,
-              });
-            }
-          }, 1000);
-        } else if (timer) {
-          clearTimeout(timer);
-          timer = null;
-        }
-      },
-      { threshold: 0.5 }
-    );
-
-    observer.observe(el);
-    return () => {
-      observer.disconnect();
-      if (timer) clearTimeout(timer);
-    };
-  }, [slide]);
-
+}> = ({ onClick, children }) => {
   return (
     <div
-      ref={cardRef}
       onClick={onClick}
       className="group relative shrink-0 w-[82vw] min-[390px]:w-[84vw] sm:w-[calc((100%-18px)/2)] md:w-[calc((100%-36px)/3)] rounded-[24px] overflow-hidden cursor-pointer snap-start glass-event-card flex flex-col sm:active:scale-[0.98]"
     >
@@ -99,7 +53,6 @@ const HappeningTodaySlideCard: React.FC<{
 export const HappeningTodaySliderComponent = ({
   events,
   config,
-  adsManifest,
   onSelectEvent,
 }: HappeningTodaySliderProps) => {
   const dragControls = useDragControls();
@@ -209,38 +162,8 @@ export const HappeningTodaySliderComponent = ({
       };
     });
 
-    if (!adsManifest || !adsManifest.happening_today?.is_enabled) {
-      return eventSlides;
-    }
-
-    const interleaved = interleaveReelAds(events, adsManifest);
-    const result: HappeningTodaySlideItem[] = [];
-
-    for (const item of interleaved) {
-      if (item.is_ad && item.ad) {
-        result.push({
-          type: "ad" as const,
-          id: `ad-${item.ad.id}`,
-          adEntity: item.ad,
-          title: item.ad.name,
-          description: item.ad.sponsor_name ? `Presented by ${item.ad.sponsor_name}` : undefined,
-          image: item.ad.image_url,
-          badge: item.ad.badge_text || "SPONSORED",
-          category: item.ad.sponsor_name || "Sponsored",
-          date: "Promotion",
-          time: "Featured",
-          venue: item.ad.sponsor_name || "Official Partner",
-          ctaText: item.ad.cta_text || "Know More",
-          ctaUrl: item.ad.redirect_url,
-        });
-      } else if (item.event) {
-        const slide = eventSlides.find((s) => s.id === item.event!.id);
-        if (slide) result.push(slide);
-      }
-    }
-
-    return result;
-  }, [events, adsManifest]);
+    return eventSlides;
+  }, [events]);
 
   // Track scroll position for chevron buttons
   const checkScroll = useCallback(() => {
@@ -434,16 +357,7 @@ export const HappeningTodaySliderComponent = ({
         >
           {slides.map((slide, idx) => {
             const handleCardClick = () => {
-              if (slide.type === "ad" && slide.adEntity && slide.ctaUrl) {
-                trackAdClick({
-                  ad_id: slide.adEntity.id,
-                  format: slide.adEntity.format,
-                  placement: "HAPPENING_TODAY",
-                  sponsor_name: slide.adEntity.sponsor_name,
-                  redirect_url: slide.ctaUrl,
-                });
-                window.open(slide.ctaUrl, "_blank", "noopener,noreferrer");
-              } else if (slide.eventId) {
+              if (slide.eventId) {
                 onSelectEvent(slide.eventId, slide.title);
               }
             };
@@ -496,9 +410,9 @@ export const HappeningTodaySliderComponent = ({
                   <div className="flex items-center justify-between gap-2 w-full">
                     {/* Time Pill: High-contrast Monospace Glass Pill */}
                     {(slide.time || slide.date) && (
-                      <span className="glass-meta-pill inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl shrink-0">
-                        <Clock className="w-3.5 h-3.5 text-orange-600 dark:text-orange-400 stroke-[2.4] shrink-0" />
-                        <span className="font-mono font-bold text-xs text-slate-950 dark:text-white glass-text-emboss">
+                      <span className="glass-meta-pill inline-flex items-center gap-1.5 md:gap-2 px-2.5 py-1 md:px-3 md:py-1.5 rounded-xl shrink-0">
+                        <Clock className="w-3.5 h-3.5 md:w-4 md:h-4 text-orange-600 dark:text-orange-400 stroke-[2.4] shrink-0" />
+                        <span className="font-mono font-bold text-xs md:text-sm text-slate-950 dark:text-white glass-text-emboss">
                           {slide.time || slide.date}
                         </span>
                       </span>
@@ -515,10 +429,10 @@ export const HappeningTodaySliderComponent = ({
                   {slide.venue && (
                     <div
                       title={slide.venue}
-                      className="glass-meta-pill flex items-start gap-1.5 px-2.5 py-1 rounded-xl w-full min-w-0"
+                      className="glass-meta-pill flex items-start gap-1.5 md:gap-2 px-2.5 py-1 md:px-3 md:py-1.5 rounded-xl w-full min-w-0"
                     >
-                      <MapPin className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 stroke-[2.4] shrink-0 mt-0.5" />
-                      <span className="font-heading font-bold text-xs text-slate-900 dark:text-slate-100 glass-text-emboss break-words line-clamp-2 leading-tight flex-1 min-w-0">
+                      <MapPin className="w-3.5 h-3.5 md:w-4 md:h-4 text-amber-600 dark:text-amber-400 stroke-[2.4] shrink-0 mt-0.5" />
+                      <span className="font-heading font-bold text-xs md:text-sm text-slate-900 dark:text-slate-100 glass-text-emboss break-words line-clamp-2 leading-tight flex-1 min-w-0">
                         {slide.venue}
                       </span>
                     </div>
@@ -596,7 +510,7 @@ export const HappeningTodaySliderComponent = ({
                 exit={{ opacity: 0 }}
                 transition={{ duration: 0.2 }}
                 onClick={() => setIsAllTodayModalOpen(false)}
-                className="fixed inset-0 bg-black/25 dark:bg-black/45 backdrop-blur-[2px] sm:bg-slate-950/60 sm:dark:bg-black/80 sm:backdrop-blur-md transition-opacity"
+                className="fixed inset-0 bg-black/25 dark:bg-black/45 backdrop-blur-[2px] sm:bg-black/25 sm:dark:bg-black/55 sm:backdrop-blur-md transition-opacity"
               />
 
               {/* Modal Sheet Window: Native-feeling bottom sheet on mobile (slide up flush), centered modal on desktop */}
@@ -633,10 +547,10 @@ export const HappeningTodaySliderComponent = ({
                 aria-modal="true"
                 aria-labelledby="today-modal-title"
               >
-                {/* Multi-layered Ambient Caustic Mesh for optical crystal refraction (visible on mobile and desktop) */}
-                <div className="absolute -top-16 -right-16 w-72 sm:w-84 h-72 sm:h-84 bg-gradient-to-bl from-orange-500/25 via-amber-400/15 to-transparent rounded-full blur-2xl sm:blur-3xl pointer-events-none" />
-                <div className="absolute -bottom-16 -left-16 w-72 sm:w-84 h-72 sm:h-84 bg-gradient-to-tr from-sky-400/20 via-indigo-500/12 to-transparent rounded-full blur-2xl sm:blur-3xl pointer-events-none" />
-                <div className="absolute top-1/2 left-1/3 -translate-x-1/2 -translate-y-1/2 w-64 sm:w-80 h-64 sm:h-80 bg-orange-500/10 rounded-full blur-2xl sm:blur-3xl pointer-events-none" />
+                {/* Multi-layered Ambient Caustic Mesh for optical crystal refraction (mobile only so desktop glass stays neutral) */}
+                <div className="sm:hidden absolute -top-16 -right-16 w-72 h-72 bg-gradient-to-bl from-orange-500/25 via-amber-400/15 to-transparent rounded-full blur-2xl pointer-events-none" />
+                <div className="sm:hidden absolute -bottom-16 -left-16 w-72 h-72 bg-gradient-to-tr from-sky-400/20 via-indigo-500/12 to-transparent rounded-full blur-2xl pointer-events-none" />
+                <div className="sm:hidden absolute top-1/2 left-1/3 -translate-x-1/2 -translate-y-1/2 w-64 h-64 bg-orange-500/10 rounded-full blur-2xl pointer-events-none" />
 
                 {/* Mobile Drag Bar */}
                 <div
@@ -691,7 +605,7 @@ export const HappeningTodaySliderComponent = ({
                 </div>
 
                 {/* Event Schedule List — Event Name Focused Continuous Schedule Stream */}
-                <div className="relative flex-1 min-h-0 flex flex-col">
+                <div className="relative flex-1 min-h-0 flex flex-col sm:bg-white/20 sm:dark:bg-white/[0.03]">
                   <div
                     className="flex-1 overflow-y-auto px-4 sm:px-6 py-2 pb-[max(1.5rem,env(safe-area-inset-bottom))] relative z-10 premium-modal-scroll"
                     style={{
@@ -778,7 +692,7 @@ export const HappeningTodaySliderComponent = ({
                   </div>
 
                   {/* Bottom Subtle Optical Fade Overlay */}
-                  <div className="pointer-events-none absolute bottom-0 inset-x-0 h-6 bg-gradient-to-t from-white/75 dark:from-[#18181c]/80 to-transparent z-20" />
+                  <div className="sm:hidden pointer-events-none absolute bottom-0 inset-x-0 h-6 bg-gradient-to-t from-white/75 dark:from-[#18181c]/80 to-transparent z-20" />
                 </div>
               </motion.div>
             </div>

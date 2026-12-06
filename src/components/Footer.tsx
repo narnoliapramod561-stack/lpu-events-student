@@ -46,7 +46,7 @@ export const Footer: React.FC<FooterProps> = ({ onNavigate, onGoToCategories }) 
               </span>
             </a>
             <p className="text-xs sm:text-sm text-gray-600 dark:text-gray-300 mb-4 sm:mb-6 leading-relaxed max-w-md break-safe">
-              Your central hub for discovering and participating in the vibrant campus life at Lovely Professional University. Fully compliant with Google AdSense Programme Policies.
+              Your central hub for discovering and participating in the vibrant campus life at Lovely Professional University.
             </p>
           </div>
 

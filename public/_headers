@@ -65,6 +65,11 @@
   Access-Control-Allow-Origin: *
   Cross-Origin-Resource-Policy: cross-origin
 
+# Service worker script: revalidate immediately so SW policy updates roll out cleanly
+/sw.js
+  Cache-Control: public, max-age=0, must-revalidate
+  Service-Worker-Allowed: /
+
 # HTML entry point: revalidate so updates are immediate
 /index.html
   Cache-Control: public, max-age=0, must-revalidate

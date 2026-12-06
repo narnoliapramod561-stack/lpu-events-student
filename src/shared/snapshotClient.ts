@@ -19,7 +19,6 @@ import {
   SNAPSHOT_PATHS,
   catalogueEventToFeedItem
 } from './snapshot';
-import type { MasterAdsPlacementManifest } from './ads/adTypes';
 import { persistentCache } from './persistentCache';
 import { registerMediaAssets } from './images/url';
 import { captureOrBufferException } from './telemetry/posthog';
@@ -143,9 +142,10 @@ export class SnapshotClient {
     const cacheKey = 'snapshot:manifest';
 
     return this._executeSingleFlight(cacheKey, async () => {
-      // Check persistent cache on soft miss
+      const previousManifest = this._manifestCache?.data || persistentCache.get<SnapshotManifest>(cacheKey, undefined, true);
+      // Check persistent cache on soft miss (only if NOT expired: allowStale = false)
       if (!forceFresh) {
-        const stored = persistentCache.get<SnapshotManifest>(cacheKey);
+        const stored = persistentCache.get<SnapshotManifest>(cacheKey, undefined, false);
         if (stored) {
           const validation = validateSnapshotManifest(stored);
           if (validation.valid) {
@@ -155,18 +155,22 @@ export class SnapshotClient {
         }
       }
 
-      // Fetch from public-content/manifest.json
+      // Fetch from public-content/manifest.json (always revalidate browser cache)
       const manifestUrl = this.buildUrl(SNAPSHOT_PATHS.MANIFEST) + (forceFresh ? `?t=${Date.now()}` : '');
       try {
         const res = await this._fetch(manifestUrl, {
           headers: { Accept: 'application/json' },
-          cache: forceFresh ? 'no-cache' : 'default',
+          cache: 'no-cache',
         });
 
         if (res.ok) {
           const json = await res.json();
           const validation = validateSnapshotManifest(json);
           if (validation.valid) {
+            if (previousManifest && previousManifest.revision !== json.revision) {
+              this._payloadCache.clear();
+              this._catalogueCache = null;
+            }
             this._manifestCache = { data: json, expiresAt: Date.now() + this._manifestTtlMs };
             persistentCache.set(cacheKey, json, this._manifestTtlMs);
             return json;
@@ -184,7 +188,7 @@ export class SnapshotClient {
           url: manifestUrl,
         });
         // Non-blocking network error; fall back to stale persistent cache if available
-        const stale = persistentCache.get<SnapshotManifest>(cacheKey);
+        const stale = persistentCache.get<SnapshotManifest>(cacheKey, undefined, true);
         if (stale) return stale;
       }
 
@@ -327,8 +331,11 @@ export class SnapshotClient {
   /**
    * Fetch the homepage bundle from snapshot, or return null if snapshot is unavailable.
    */
-  public async getHomepageSnapshot(forceFresh = false): Promise<HomepageSnapshotPayload | null> {
-    const manifest = await this.getManifest(forceFresh);
+  public async getHomepageSnapshot(
+    forceFresh = false,
+    manifestOverride?: SnapshotManifest | null
+  ): Promise<HomepageSnapshotPayload | null> {
+    const manifest = manifestOverride ?? (await this.getManifest(forceFresh));
     if (!manifest || !manifest.resources.homepage) {
       return null;
     }
@@ -380,12 +387,15 @@ export class SnapshotClient {
   /**
    * Fetch complete published events catalogue from snapshot.
    */
-  public async getEventsCatalogueSnapshot(forceFresh = false): Promise<CompactCatalogueEvent[] | null> {
-    if (!forceFresh && this._catalogueCache && this._catalogueCache.length > 0) {
+  public async getEventsCatalogueSnapshot(
+    forceFresh = false,
+    manifestOverride?: SnapshotManifest | null
+  ): Promise<CompactCatalogueEvent[] | null> {
+    if (!forceFresh && !manifestOverride && this._catalogueCache && this._catalogueCache.length > 0) {
       return this._catalogueCache;
     }
 
-    const manifest = await this.getManifest(forceFresh);
+    const manifest = manifestOverride ?? (await this.getManifest(forceFresh));
     if (!manifest || !manifest.resources.catalogue) return null;
 
     const payload = await this.fetchPayload<EventsCatalogueSnapshotPayload>(manifest.resources.catalogue, forceFresh);
@@ -403,6 +413,26 @@ export class SnapshotClient {
   }
 
   /**
+   * Fetch homepage and catalogue snapshots using a single manifest pointer
+   * so both payloads are guaranteed to belong to the same revision.
+   */
+  public async getHomepageAndCatalogueSnapshots(forceFresh = false): Promise<{
+    manifest: SnapshotManifest | null;
+    homepage: HomepageSnapshotPayload | null;
+    catalogue: CompactCatalogueEvent[] | null;
+  }> {
+    const manifest = await this.getManifest(forceFresh);
+    if (!manifest) {
+      return { manifest: null, homepage: null, catalogue: null };
+    }
+    const [homepage, catalogue] = await Promise.all([
+      this.getHomepageSnapshot(forceFresh, manifest),
+      this.getEventsCatalogueSnapshot(forceFresh, manifest),
+    ]);
+    return { manifest, homepage, catalogue };
+  }
+
+  /**
    * Fetch single event detail snapshot.
    */
   public async getEventDetailSnapshot(eventId: string, forceFresh = false): Promise<Event | null> {
@@ -417,83 +447,6 @@ export class SnapshotClient {
       return payload.event;
     }
     return null;
-  }
-
-  /**
-   * Fetch master ads placement manifest and active creative entities.
-   * Caches in memory and persistent storage.
-   * Returns fallback disabled configuration if ads manifest is not yet published.
-   */
-  public async getAdsManifest(forceFresh = false): Promise<MasterAdsPlacementManifest> {
-    const fallbackManifest: MasterAdsPlacementManifest = {
-      version: '1.0.0',
-      generated_at: new Date().toISOString(),
-      hero_carousel: { is_enabled: false, frequency: 3, selected_ad_ids: [], slide_duration_ms: 6000 },
-      hero_strip: { is_enabled: false, selected_ad_id: null, auto_rotate: false },
-      happening_today: { is_enabled: false, fallback_frequency: 4, bindings: [] },
-      event_hub: { is_enabled: false, fallback_frequency: 6, suppress_on_search: true, bindings: [] },
-      ads: {},
-    };
-
-    // 1. Direct Edge route: query /api/public/ads-manifest directly from Cloudflare Worker edge.
-    // Cloudflare Worker serves this with 30s Edge TTL and immediate invalidation, avoiding R2 compilation lag.
-    if (typeof window !== 'undefined') {
-      try {
-        const liveRes = await this._fetch('/api/public/ads-manifest', {
-          headers: { Accept: 'application/json' },
-          cache: forceFresh ? 'no-cache' : 'default',
-        });
-        if (liveRes.ok) {
-          const liveData = await liveRes.json();
-          if (liveData && (liveData.hero_carousel || liveData.ads)) {
-            return liveData;
-          }
-        }
-      } catch {}
-    }
-
-    try {
-      const manifest = await this.getManifest(forceFresh);
-      const adsPath = manifest?.resources?.ads || (manifest?.revision ? `revisions/${manifest.revision}/ads-manifest.json` : null);
-      if (!adsPath) {
-        return fallbackManifest;
-      }
-
-      const payload = await this.fetchPayload<MasterAdsPlacementManifest>(adsPath);
-      if (payload && payload.ads && typeof payload.ads === 'object') {
-        if (
-          Object.keys(payload.ads).length === 0 &&
-          typeof window !== 'undefined' &&
-          (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1') &&
-          this._publicContentBaseUrl !== '/public-content'
-        ) {
-          try {
-            const localRes = await fetch('/public-content/revisions/rev_local_fixture/ads-manifest.json');
-            if (localRes.ok) {
-              const localPayload = await localRes.json();
-              if (localPayload && localPayload.ads && Object.keys(localPayload.ads).length > 0) {
-                return localPayload;
-              }
-            }
-          } catch {}
-        }
-        return payload;
-      }
-    } catch (err) {
-      captureOrBufferException(err, { source: 'SnapshotClient:getAdsManifest' });
-    }
-
-    if (typeof window !== 'undefined' && (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1')) {
-      try {
-        const localRes = await fetch('/public-content/revisions/rev_local_fixture/ads-manifest.json');
-        if (localRes.ok) {
-          const localPayload = await localRes.json();
-          if (localPayload && localPayload.ads) return localPayload;
-        }
-      } catch {}
-    }
-
-    return fallbackManifest;
   }
 
   /**

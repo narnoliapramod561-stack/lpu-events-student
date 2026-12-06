@@ -287,14 +287,12 @@ export async function buildSnapshotRevisionPayloads(
       categories: `revisions/${revision}/categories.json`,
       event_details_dir: `revisions/${revision}/event-details`,
       archive_catalogue: `revisions/${revision}/archive-catalogue.json`,
-      ads: `revisions/${revision}/ads-manifest.json`,
     },
     meta: {
       active_event_count: compactEvents.length,
       past_event_count: 0,
       category_count: categories.total_count,
       carousel_count: homepage.carousel.length,
-      ad_count: 0,
       db_resource_versions: dbVersions,
       db_version_fingerprint: calculateVersionFingerprint(dbVersions),
     },
@@ -414,9 +412,7 @@ export async function publishSnapshotRevision(
 
     // Helper for payload upload with strict immutable caching
     const IMMUTABLE_CACHE_CONTROL = 'public, max-age=31536000, immutable';
-    const MANIFEST_CACHE_CONTROL = opts.isUrgent
-      ? 'public, max-age=0, s-maxage=0, must-revalidate'
-      : 'public, max-age=60, s-maxage=60, stale-while-revalidate=300';
+    const MANIFEST_CACHE_CONTROL = 'public, max-age=0, s-maxage=0, must-revalidate';
 
     const uploadPayload = async (key: string, dataObj: any): Promise<void> => {
       const jsonStr = JSON.stringify(dataObj);
