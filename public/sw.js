@@ -11,9 +11,9 @@
  *  5. Reduces edge requests by up to 40% during campus mega-fests.
  */
 
-const STATIC_CACHE = 'lpu-static-v3';
-const API_TAXONOMY_CACHE = 'lpu-taxonomies-v3';
-const DYNAMIC_CACHE = 'lpu-dynamic-v3';
+const STATIC_CACHE = 'lpu-static-v4';
+const API_TAXONOMY_CACHE = 'lpu-taxonomies-v4';
+const DYNAMIC_CACHE = 'lpu-dynamic-v4';
 
 const STATIC_PRECACHE_URLS = [
   '/',
@@ -147,22 +147,26 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // 2. Common Public Taxonomies: Stale-While-Revalidate (SWR)
-  // Delivers instant category list from CacheStorage, refreshes in background
+  // 2. Common Public Taxonomies & Carousel: Network-First with Offline Cache Fallback
   if (isTaxonomyApi(url)) {
     event.respondWith(
       caches.open(API_TAXONOMY_CACHE).then(async (cache) => {
-        const cached = await cache.match(req);
-        const fetchPromise = fetch(req)
-          .then((fresh) => {
-            if (fresh && fresh.status === 200) {
-              cache.put(req, fresh.clone());
-            }
-            return fresh;
-          })
-          .catch(() => cached);
-
-        return cached || fetchPromise;
+        try {
+          const fresh = await fetch(req);
+          if (fresh && fresh.status === 200) {
+            cache.put(req, fresh.clone());
+          }
+          return fresh;
+        } catch {
+          const cached = await cache.match(req);
+          if (cached) {
+            return cached;
+          }
+          return new Response(JSON.stringify({ error: 'Network timeout, offline mode active' }), {
+            status: 503,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
       })
     );
     return;

@@ -607,6 +607,161 @@ function truncateDescription(text: string, maxLen = 160): string {
   return clean.substring(0, maxLen - 3).trim() + '...';
 }
 
+// ─── Supabase Origin Circuit Breaker & R2/D1 Snapshot Shield ─────────────────
+
+let supabaseConsecutiveFailures = 0;
+let supabaseCircuitOpenUntil = 0;
+let supabaseWindowStart = 0;
+let supabaseCallsInWindow = 0;
+const SUPABASE_CIRCUIT_THRESHOLD = 2;
+const SUPABASE_CIRCUIT_COOLDOWN_MS = 60_000;
+const SUPABASE_MAX_CALLS_PER_MINUTE = 30;
+
+let snapshotTableEnsured = false;
+const d1WriteCooldowns = new Map<string, { revision: string | null; ts: number }>();
+const r2D1InFlight = new Map<string, Promise<{ data: any; source: 'r2' | 'd1' } | null>>();
+
+async function ensureSnapshotCacheTable(db?: D1Database): Promise<boolean> {
+  if (!db) return false;
+  if (snapshotTableEnsured) return true;
+  try {
+    await db.prepare(
+      `CREATE TABLE IF NOT EXISTS snapshot_cache (
+        cache_key TEXT PRIMARY KEY,
+        payload TEXT NOT NULL,
+        revision TEXT,
+        updated_at INTEGER NOT NULL
+      )`
+    ).run();
+    snapshotTableEnsured = true;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function readD1Snapshot<T = any>(env: Env, cacheKey: string): Promise<{ data: T; revision: string | null } | null> {
+  if (!(await ensureSnapshotCacheTable(env.DB))) return null;
+  try {
+    const row = (await env.DB!.prepare(
+      'SELECT payload, revision FROM snapshot_cache WHERE cache_key = ?'
+    ).bind(cacheKey).first()) as { payload: string; revision: string | null } | null;
+    if (!row || typeof row.payload !== 'string') return null;
+    return { data: JSON.parse(row.payload) as T, revision: row.revision ?? null };
+  } catch {
+    return null;
+  }
+}
+
+async function writeD1Snapshot(
+  env: Env,
+  cacheKey: string,
+  payloadText: string,
+  revision: string | null = null
+): Promise<void> {
+  const now = Date.now();
+  const prev = d1WriteCooldowns.get(cacheKey);
+  if (prev && prev.revision === revision && now - prev.ts < 60_000) {
+    return;
+  }
+  if (!(await ensureSnapshotCacheTable(env.DB))) return;
+  try {
+    await env.DB!.prepare(
+      `INSERT INTO snapshot_cache (cache_key, payload, revision, updated_at)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT(cache_key) DO UPDATE SET
+         payload = excluded.payload,
+         revision = excluded.revision,
+         updated_at = excluded.updated_at`
+    ).bind(cacheKey, payloadText, revision, now).run();
+    d1WriteCooldowns.set(cacheKey, { revision, ts: now });
+  } catch {
+    // Non-fatal D1 backup write failure
+  }
+}
+
+async function fetchR2JsonWithD1Backup<T = any>(
+  env: Env,
+  ctx: ExecutionContext | undefined,
+  r2Path: string,
+  d1Key: string,
+  revision: string | null = null
+): Promise<{ data: T; source: 'r2' | 'd1' } | null> {
+  const flightKey = `${d1Key}:${revision || ''}`;
+  const existing = r2D1InFlight.get(flightKey);
+  if (existing) {
+    return existing as Promise<{ data: T; source: 'r2' | 'd1' } | null>;
+  }
+
+  const leaderPromise = (async (): Promise<{ data: T; source: 'r2' | 'd1' } | null> => {
+    const cleanPath = r2Path.replace(/^\/+/, '');
+    const r2Url = `${R2_IMAGE_CDN}/${cleanPath}`;
+    try {
+      const res = await fetch(r2Url, {
+        headers: { Accept: 'application/json' },
+        signal: AbortSignal.timeout(4000),
+      });
+      if (res.ok) {
+        const text = await res.text();
+        const parsed = JSON.parse(text) as T;
+        const writePromise = writeD1Snapshot(env, d1Key, text, revision);
+        if (ctx && typeof ctx.waitUntil === 'function') {
+          ctx.waitUntil(writePromise);
+        } else {
+          await writePromise;
+        }
+        return { data: parsed, source: 'r2' };
+      }
+    } catch {
+      // Fall through to D1 backup on R2 timeout/network/parse error
+    }
+
+    const d1Backup = await readD1Snapshot<T>(env, d1Key);
+    if (d1Backup) {
+      return { data: d1Backup.data, source: 'd1' };
+    }
+    return null;
+  })().finally(() => {
+    r2D1InFlight.delete(flightKey);
+  });
+
+  r2D1InFlight.set(flightKey, leaderPromise);
+  return leaderPromise;
+}
+
+function resolveSnapshotFilePath(fileEntry: string): string {
+  const clean = fileEntry.replace(/^\/+/, '');
+  return clean.startsWith('public-content/') ? clean : `public-content/${clean}`;
+}
+
+async function loadSnapshotSection<T = any>(
+  env: Env,
+  ctx: ExecutionContext | undefined,
+  section: 'homepage' | 'categories' | 'events_catalogue'
+): Promise<{ data: T; manifest: any; source: 'r2' | 'd1' } | null> {
+  const manifestRes = await fetchR2JsonWithD1Backup<any>(
+    env,
+    ctx,
+    'public-content/manifest.json',
+    'manifest.json'
+  );
+  if (!manifestRes || !manifestRes.data?.files?.[section]) {
+    return null;
+  }
+  const manifest = manifestRes.data;
+  const revision = manifest.active_revision || null;
+  const r2Path = resolveSnapshotFilePath(String(manifest.files[section]));
+  const sectionRes = await fetchR2JsonWithD1Backup<T>(
+    env,
+    ctx,
+    r2Path,
+    `section:${section}`,
+    revision
+  );
+  if (!sectionRes) return null;
+  return { data: sectionRes.data, manifest, source: sectionRes.source };
+}
+
 // ─── Supabase Origin Fetcher ─────────────────────────────────────────────────
 
 async function fetchFromSupabase(
@@ -615,6 +770,29 @@ async function fetchFromSupabase(
   body?: unknown,
   env?: Env
 ): Promise<{ ok: boolean; status: number; data: unknown }> {
+  const now = Date.now();
+  if (now < supabaseCircuitOpenUntil) {
+    return {
+      ok: false,
+      status: 503,
+      data: { message: 'Supabase origin circuit open; serving edge/D1 backup' },
+    };
+  }
+
+  if (now - supabaseWindowStart > 60_000) {
+    supabaseWindowStart = now;
+    supabaseCallsInWindow = 0;
+  }
+  if (supabaseCallsInWindow >= SUPABASE_MAX_CALLS_PER_MINUTE) {
+    supabaseCircuitOpenUntil = now + SUPABASE_CIRCUIT_COOLDOWN_MS;
+    return {
+      ok: false,
+      status: 503,
+      data: { message: 'Supabase origin rate shield active' },
+    };
+  }
+  supabaseCallsInWindow++;
+
   const supabaseUrl = (env?.SUPABASE_URL || DEFAULT_SUPABASE_URL).replace(/\/+$/, '');
   const anonKey = env?.SUPABASE_ANON_KEY || DEFAULT_ANON_KEY;
 
@@ -635,16 +813,28 @@ async function fetchFromSupabase(
       method,
       headers,
       body: body ? JSON.stringify(body) : undefined,
+      signal: AbortSignal.timeout(6000),
     });
 
     if (!res.ok) {
+      if (res.status === 429 || res.status >= 500) {
+        supabaseConsecutiveFailures++;
+        if (supabaseConsecutiveFailures >= SUPABASE_CIRCUIT_THRESHOLD) {
+          supabaseCircuitOpenUntil = Date.now() + SUPABASE_CIRCUIT_COOLDOWN_MS;
+        }
+      }
       const errorText = await res.text().catch(() => 'Unknown error');
       return { ok: false, status: res.status, data: { message: errorText } };
     }
 
+    supabaseConsecutiveFailures = 0;
     const data = await res.json();
     return { ok: true, status: 200, data };
   } catch (err) {
+    supabaseConsecutiveFailures++;
+    if (supabaseConsecutiveFailures >= SUPABASE_CIRCUIT_THRESHOLD) {
+      supabaseCircuitOpenUntil = Date.now() + SUPABASE_CIRCUIT_COOLDOWN_MS;
+    }
     return {
       ok: false,
       status: 502,
@@ -1066,17 +1256,30 @@ async function handleCachedEndpoint(
 
 async function handleCategories(origin: string, env: Env, ctx: ExecutionContext, request?: Request): Promise<Response> {
   const cacheKeyUrl = buildCacheKey(origin, '/api/public/categories', {});
-  return handleCachedEndpoint(cacheKeyUrl, 'categories', () =>
-    fetchFromSupabaseCoalesced(
+  return handleCachedEndpoint(cacheKeyUrl, 'categories', async () => {
+    const snap = await loadSnapshotSection<any>(env, ctx, 'categories');
+    const categories = Array.isArray(snap?.data?.categories)
+      ? snap.data.categories
+      : Array.isArray(snap?.data)
+        ? snap.data
+        : null;
+    if (categories) {
+      return { ok: true, status: 200, data: categories };
+    }
+    return fetchFromSupabaseCoalesced(
       `categories?select=${encodeURIComponent(PROJECTIONS.categories)}&is_active=eq.true&order=sort_order.asc&subcategories.order=sort_order.asc`,
       'GET', undefined, env
-    ), ctx, request
-  );
+    );
+  }, ctx, request);
 }
 
 async function handleCarousel(origin: string, env: Env, ctx: ExecutionContext, request?: Request): Promise<Response> {
   const cacheKeyUrl = buildCacheKey(origin, '/api/public/carousel', {});
   return handleCachedEndpoint(cacheKeyUrl, 'carousel', async () => {
+    const snap = await loadSnapshotSection<any>(env, ctx, 'homepage');
+    if (snap?.data && Array.isArray(snap.data.carousel)) {
+      return { ok: true, status: 200, data: snap.data.carousel };
+    }
     const res = await fetchFromSupabaseCoalesced(
       `carousel_items?select=${encodeURIComponent(PROJECTIONS.carousel)}&is_active=eq.true&order=sort_order.asc`,
       'GET', undefined, env
@@ -1099,6 +1302,10 @@ async function handleCarousel(origin: string, env: Env, ctx: ExecutionContext, r
 async function handleFeatured(origin: string, env: Env, ctx: ExecutionContext, request?: Request): Promise<Response> {
   const cacheKeyUrl = buildCacheKey(origin, '/api/public/featured', {});
   return handleCachedEndpoint(cacheKeyUrl, 'featured', async () => {
+    const snap = await loadSnapshotSection<any>(env, ctx, 'homepage');
+    if (snap?.data && Array.isArray(snap.data.featured)) {
+      return { ok: true, status: 200, data: snap.data.featured };
+    }
     const res = await fetchFromSupabaseCoalesced(
       `featured_events?select=${encodeURIComponent(PROJECTIONS.featured)}&order=sort_order.asc`,
       'GET', undefined, env
@@ -1115,6 +1322,10 @@ async function handleFeatured(origin: string, env: Env, ctx: ExecutionContext, r
 async function handleTrending(origin: string, env: Env, ctx: ExecutionContext, request?: Request): Promise<Response> {
   const cacheKeyUrl = buildCacheKey(origin, '/api/public/trending', {});
   return handleCachedEndpoint(cacheKeyUrl, 'trending', async () => {
+    const snap = await loadSnapshotSection<any>(env, ctx, 'homepage');
+    if (snap?.data && Array.isArray(snap.data.trending)) {
+      return { ok: true, status: 200, data: snap.data.trending };
+    }
     const res = await fetchFromSupabaseCoalesced(
       `trending_events?select=${encodeURIComponent(PROJECTIONS.trending)}&order=sort_order.asc`,
       'GET', undefined, env
@@ -1134,10 +1345,13 @@ async function handleTrending(origin: string, env: Env, ctx: ExecutionContext, r
 
 async function handleSettings(origin: string, env: Env, ctx: ExecutionContext, request?: Request): Promise<Response> {
   const cacheKeyUrl = buildCacheKey(origin, '/api/public/settings', {});
-  return handleCachedEndpoint(cacheKeyUrl, 'settings', () =>
-    fetchFromSupabaseCoalesced(`global_settings?select=${encodeURIComponent(PROJECTIONS.settings)}`, 'GET', undefined, env),
-    ctx, request
-  );
+  return handleCachedEndpoint(cacheKeyUrl, 'settings', async () => {
+    const snap = await loadSnapshotSection<any>(env, ctx, 'homepage');
+    if (snap?.data && Array.isArray(snap.data.settings)) {
+      return { ok: true, status: 200, data: snap.data.settings };
+    }
+    return fetchFromSupabaseCoalesced(`global_settings?select=${encodeURIComponent(PROJECTIONS.settings)}`, 'GET', undefined, env);
+  }, ctx, request);
 }
 
 async function handleEventFeed(
@@ -1170,10 +1384,50 @@ async function handleEventFeed(
   const cacheKeyUrl = buildCacheKey(origin, '/api/public/events', params);
 
   return handleCachedEndpoint(cacheKeyUrl, 'events', async () => {
+    const normalizedTimeline = timeline.toLowerCase().replace('_', '-');
+    const snap = await loadSnapshotSection<any>(env, ctx, 'events_catalogue');
+    if (snap?.data && Array.isArray(snap.data.events)) {
+      const nowMs = Date.now();
+      let rangeStartMs: number | null = null;
+      let rangeEndMs: number | null = null;
+
+      if (normalizedTimeline === 'today') {
+        const bounds = getISTDayBounds(todayIST());
+        rangeStartMs = new Date(bounds.startIso).getTime();
+        rangeEndMs = new Date(bounds.endIso).getTime();
+      } else if (normalizedTimeline === 'tomorrow') {
+        const bounds = getISTDayBounds(tomorrowIST());
+        rangeStartMs = new Date(bounds.startIso).getTime();
+        rangeEndMs = new Date(bounds.endIso).getTime();
+      } else if (normalizedTimeline === 'this-week') {
+        const week = thisWeekIST();
+        rangeStartMs = new Date(getISTDayBounds(week.start).startIso).getTime();
+        rangeEndMs = new Date(getISTDayBounds(week.end).endIso).getTime();
+      } else if (date) {
+        const bounds = getISTDayBounds(date);
+        rangeStartMs = new Date(bounds.startIso).getTime();
+        rangeEndMs = new Date(bounds.endIso).getTime();
+      }
+
+      const filtered = (snap.data.events as any[]).filter((evt: any) => {
+        if (evt.status && evt.status !== 'PUBLISHED') return false;
+        if (categoryId && evt.category_id !== categoryId) return false;
+        if (subcategoryId && evt.subcategory_id !== subcategoryId) return false;
+        if (pricingType && String(evt.pricing_type || '').toUpperCase() !== pricingType.toUpperCase()) return false;
+        const startMs = evt.start_at ? new Date(evt.start_at).getTime() : 0;
+        const endMs = evt.end_at ? new Date(evt.end_at).getTime() : startMs;
+        if (rangeStartMs !== null && rangeEndMs !== null) {
+          return startMs <= rangeEndMs && endMs >= rangeStartMs;
+        }
+        return endMs >= nowMs;
+      });
+      filtered.sort((a, b) => new Date(a.start_at || 0).getTime() - new Date(b.start_at || 0).getTime());
+      return { ok: true, status: 200, data: filtered.slice(offset, offset + limit) };
+    }
+
     let path = `events?select=${encodeURIComponent(PROJECTIONS.eventFeed)}&status=eq.PUBLISHED`;
 
     const nowIso = new Date().toISOString();
-    const normalizedTimeline = timeline.toLowerCase().replace('_', '-');
 
     if (normalizedTimeline === 'today') {
       const today = todayIST();
@@ -1217,6 +1471,32 @@ async function handleEventDetail(
   const cacheKeyUrl = buildCacheKey(origin, `/api/public/events/${normalizedId}`, {});
 
   return handleCachedEndpoint(cacheKeyUrl, 'eventDetail', async () => {
+    const manifestRes = await fetchR2JsonWithD1Backup<any>(env, ctx, 'public-content/manifest.json', 'manifest.json');
+    const rev = manifestRes?.data?.active_revision;
+    if (rev) {
+      const detailSnap = await fetchR2JsonWithD1Backup<any>(
+        env,
+        ctx,
+        `public-content/revisions/${rev}/events/${normalizedId}.json`,
+        `event:${normalizedId}`,
+        rev
+      );
+      const evt = detailSnap?.data?.event || detailSnap?.data;
+      if (evt && evt.id && evt.status !== 'DRAFT' && evt.status !== 'DELETED') {
+        return { ok: true, status: 200, data: evt };
+      }
+    }
+
+    const catalogueSnap = await loadSnapshotSection<any>(env, ctx, 'events_catalogue');
+    if (catalogueSnap?.data && Array.isArray(catalogueSnap.data.events)) {
+      const match = (catalogueSnap.data.events as any[]).find(
+        (e: any) => String(e.id || '').toLowerCase() === normalizedId && e.status !== 'DRAFT' && e.status !== 'DELETED'
+      );
+      if (match) {
+        return { ok: true, status: 200, data: match };
+      }
+    }
+
     const res = await fetchFromSupabaseCoalesced(
       `events?id=eq.${normalizedId}&select=${encodeURIComponent(PROJECTIONS.eventDetail)}`,
       'GET', undefined, env
@@ -1270,6 +1550,52 @@ async function handleSearch(
   const cacheKeyUrl = buildCacheKey(origin, '/api/public/search', params);
 
   return handleCachedEndpoint(cacheKeyUrl, 'search', async () => {
+    const snap = await loadSnapshotSection<any>(env, ctx, 'events_catalogue');
+    if (snap?.data && Array.isArray(snap.data.events)) {
+      const qLower = normalizedQuery.toLowerCase();
+      const nowMs = Date.now();
+      const normalizedTimeline = timeline.toLowerCase().replace('_', '-');
+      let rangeStartMs: number | null = null;
+      let rangeEndMs: number | null = null;
+
+      if (normalizedTimeline === 'today') {
+        const bounds = getISTDayBounds(todayIST());
+        rangeStartMs = new Date(bounds.startIso).getTime();
+        rangeEndMs = new Date(bounds.endIso).getTime();
+      } else if (normalizedTimeline === 'tomorrow') {
+        const bounds = getISTDayBounds(tomorrowIST());
+        rangeStartMs = new Date(bounds.startIso).getTime();
+        rangeEndMs = new Date(bounds.endIso).getTime();
+      } else if (normalizedTimeline === 'this-week') {
+        const week = thisWeekIST();
+        rangeStartMs = new Date(getISTDayBounds(week.start).startIso).getTime();
+        rangeEndMs = new Date(getISTDayBounds(week.end).endIso).getTime();
+      } else if (date && DATE_REGEX.test(date)) {
+        const bounds = getISTDayBounds(date);
+        rangeStartMs = new Date(bounds.startIso).getTime();
+        rangeEndMs = new Date(bounds.endIso).getTime();
+      }
+
+      const matched = (snap.data.events as any[]).filter((evt: any) => {
+        if (evt.status && evt.status !== 'PUBLISHED') return false;
+        if (categoryId && UUID_REGEX.test(categoryId) && evt.category_id !== categoryId) return false;
+        if (subcategoryId && UUID_REGEX.test(subcategoryId) && evt.subcategory_id !== subcategoryId) return false;
+        if (pricingType && ['FREE', 'PAID'].includes(pricingType.toUpperCase()) &&
+            String(evt.pricing_type || '').toUpperCase() !== pricingType.toUpperCase()) return false;
+        const startMs = evt.start_at ? new Date(evt.start_at).getTime() : 0;
+        const endMs = evt.end_at ? new Date(evt.end_at).getTime() : startMs;
+        if (rangeStartMs !== null && rangeEndMs !== null) {
+          if (!(startMs <= rangeEndMs && endMs >= rangeStartMs)) return false;
+        } else if (endMs < nowMs) {
+          return false;
+        }
+        const haystack = `${evt.title || ''} ${evt.short_description || ''} ${evt.venue || ''} ${evt.organizer_name || ''}`.toLowerCase();
+        return haystack.includes(qLower);
+      });
+
+      return { ok: true, status: 200, data: matched.slice(offset, offset + limit) };
+    }
+
     const rpcPayload: Record<string, unknown> = {
       query_text: normalizedQuery,
       limit_count: limit,
@@ -1323,6 +1649,22 @@ async function handleHomepage(origin: string, env: Env, ctx: ExecutionContext, r
   const cacheKeyUrl = buildCacheKey(origin, '/api/public/homepage', {});
 
   return handleCachedEndpoint(cacheKeyUrl, 'homepage', async () => {
+    const snap = await loadSnapshotSection<any>(env, ctx, 'homepage');
+    if (snap?.data && Array.isArray(snap.data.categories) && Array.isArray(snap.data.events)) {
+      return {
+        ok: true,
+        status: 200,
+        data: {
+          categories: snap.data.categories,
+          carousel: Array.isArray(snap.data.carousel) ? snap.data.carousel : [],
+          featured: Array.isArray(snap.data.featured) ? snap.data.featured : [],
+          trending: Array.isArray(snap.data.trending) ? snap.data.trending : [],
+          settings: Array.isArray(snap.data.settings) ? snap.data.settings : [],
+          events: snap.data.events,
+        },
+      };
+    }
+
     const nowIso = new Date().toISOString();
 
     const [
@@ -2546,7 +2888,7 @@ async function handleEventPageSeo(
     status: 200,
     headers: {
       'Content-Type': 'text/html; charset=utf-8',
-      'Cache-Control': 'public, s-maxage=1800, max-age=0, stale-while-revalidate=86400',
+      'Cache-Control': 'public, s-maxage=60, max-age=0, must-revalidate',
       'X-SEO-Engine': 'edge-rewriter',
       'X-Event-Id': event.id,
       ...SECURITY_HEADERS,
@@ -2782,7 +3124,7 @@ async function handleDirectoryPageSeo(env: Env, origin: string): Promise<Respons
     status: 200,
     headers: {
       'Content-Type': 'text/html; charset=utf-8',
-      'Cache-Control': 'public, s-maxage=3600, max-age=300, stale-while-revalidate=86400',
+      'Cache-Control': 'public, s-maxage=60, max-age=0, must-revalidate',
       'X-Robots-Tag': 'index, follow',
       'x-seo-engine': 'edge-directory',
       ...SECURITY_HEADERS,
@@ -2793,11 +3135,11 @@ async function handleDirectoryPageSeo(env: Env, origin: string): Promise<Respons
 // In-memory cache for root HTML and R2 snapshot data to guarantee sub-millisecond edge responses
 let cachedHomepageHtmlText: string | null = null;
 let cachedHomepageHtmlTimestamp = 0;
-const HOMEPAGE_HTML_CACHE_TTL = 300_000; // 5 minutes
+const HOMEPAGE_HTML_CACHE_TTL = 60_000; // 1 minute
 
 let cachedR2HomepageSnapshot: { heroImageUrl: string; events: any[] } | null = null;
 let cachedR2HomepageSnapshotTs = 0;
-const R2_SNAPSHOT_TTL = 180_000; // 3 minutes
+const R2_SNAPSHOT_TTL = 30_000; // 30 seconds
 
 async function getFastEdgeHomepageData(): Promise<{ heroImageUrl: string; events: any[] }> {
   if (cachedR2HomepageSnapshot && (Date.now() - cachedR2HomepageSnapshotTs < R2_SNAPSHOT_TTL)) {
@@ -2868,7 +3210,7 @@ async function handleHomepageSeo(env: Env, origin: string, url?: URL, explicitCa
   if (!isNoCache && !categoryKey && cachedHomepageHtmlText && (Date.now() - cachedHomepageHtmlTimestamp < HOMEPAGE_HTML_CACHE_TTL)) {
     const headers = new Headers({
       'Content-Type': 'text/html; charset=utf-8',
-      'Cache-Control': 'public, s-maxage=900, max-age=60, stale-while-revalidate=86400',
+      'Cache-Control': 'public, s-maxage=60, max-age=0, must-revalidate',
       'X-SEO-Engine': 'edge-isolate-memory',
       'CF-Cache-Status': 'HIT',
       'X-Edge-Cache': 'HIT',
@@ -2920,7 +3262,14 @@ async function handleHomepageSeo(env: Env, origin: string, url?: URL, explicitCa
   } catch { }
 
   const heroDesktopUrl = heroImageUrl || '/defaults/hero_default_desktop.webp';
-  const heroMobileUrl = heroImageUrl || '/defaults/hero_default_mobile.webp';
+  let heroMobileUrl = heroImageUrl || '/defaults/hero_default_mobile.webp';
+  if (heroImageUrl) {
+    if (heroImageUrl.includes('/variants/') && heroImageUrl.endsWith('hero_desktop.webp')) {
+      heroMobileUrl = heroImageUrl.replace('hero_desktop.webp', 'hero_mobile.webp');
+    } else if (heroImageUrl.includes('/events/v2/') && heroImageUrl.endsWith('/hero.webp')) {
+      heroMobileUrl = heroImageUrl.replace('/hero.webp', '/hero_800w.webp');
+    }
+  }
 
   const heroDesktopProxy = heroDesktopUrl;
   const heroMobileProxy = heroMobileUrl;
@@ -3269,7 +3618,7 @@ async function handleHomepageSeo(env: Env, origin: string, url?: URL, explicitCa
 
   const respHeaders = new Headers({
     'Content-Type': 'text/html; charset=utf-8',
-    'Cache-Control': 'public, s-maxage=900, max-age=60, stale-while-revalidate=86400',
+    'Cache-Control': 'public, s-maxage=60, max-age=0, must-revalidate',
     'X-SEO-Engine': 'edge-rewriter',
     'CF-Cache-Status': 'MISS',
     'X-Edge-Cache': 'MISS',
@@ -3500,7 +3849,7 @@ async function handleStaticPageSeo(pathname: string, env: Env, origin: string): 
     status: 200,
     headers: {
       'Content-Type': 'text/html; charset=utf-8',
-      'Cache-Control': 'public, s-maxage=3600, max-age=60, stale-while-revalidate=86400',
+      'Cache-Control': 'public, s-maxage=60, max-age=0, must-revalidate',
       'X-SEO-Engine': 'edge-rewriter',
       ...SECURITY_HEADERS,
     },
@@ -3639,27 +3988,59 @@ export default {
             return handleHomepageSeo(env, origin, url, undefined, ctx);
           }
 
-          // ─── Public Content Snapshot Proxy (Delivers live R2 / Supabase snapshots in dev and edge) ──────
+          // ─── Public Content Snapshot Proxy (R2 -> Edge Cache -> D1 Backup) ──────
           if (url.pathname.startsWith('/public-content/')) {
+            const isImmutableRevision = url.pathname.startsWith('/public-content/revisions/');
+            const d1Key = url.pathname.endsWith('/manifest.json') ? 'manifest.json' : url.pathname;
+            const cache = (caches as any).default;
+            const cacheKey = new Request(`${origin}${url.pathname}`, { method: 'GET' });
+
+            if (isImmutableRevision) {
+              const cached = await cache.match(cacheKey);
+              if (cached) {
+                return cached;
+              }
+            }
+
+            const makeSnapshotResponse = (body: string, fallbackSource?: string) =>
+              new Response(body, {
+                status: 200,
+                headers: {
+                  'Content-Type': 'application/json; charset=utf-8',
+                  'Cache-Control': isImmutableRevision
+                    ? 'public, max-age=31536000, immutable'
+                    : 'no-cache, no-store, must-revalidate',
+                  'Access-Control-Allow-Origin': '*',
+                  ...(fallbackSource ? { 'X-Snapshot-Fallback': fallbackSource } : {}),
+                },
+              });
+
             try {
               const r2Url = `https://images.lpuevents.live${url.pathname}`;
               const r2Res = await fetch(r2Url, {
                 headers: { 'Accept': 'application/json' },
+                signal: AbortSignal.timeout(4000),
               });
               if (r2Res.ok) {
                 const body = await r2Res.text();
-                return new Response(body, {
-                  status: 200,
-                  headers: {
-                    'Content-Type': 'application/json; charset=utf-8',
-                    'Cache-Control': 'no-cache, no-store, must-revalidate',
-                    'Access-Control-Allow-Origin': '*',
-                  },
-                });
+                const resp = makeSnapshotResponse(body);
+                if (isImmutableRevision) {
+                  ctx.waitUntil(cache.put(cacheKey, resp.clone()));
+                }
+                ctx.waitUntil(writeD1Snapshot(env, d1Key, body));
+                return resp;
               }
             } catch (err) {
               console.warn('[Worker] Failed to proxy /public-content to live R2/origin:', err);
             }
+
+            // R2 unavailable: serve D1 backup so clients never trigger a Supabase fallback spike
+            const d1Backup = await readD1Snapshot<unknown>(env, d1Key);
+            if (d1Backup) {
+              return makeSnapshotResponse(JSON.stringify(d1Backup.data), 'D1_BACKUP');
+            }
+
+            return errorResponse('Snapshot temporarily unavailable', 503);
           }
 
           // All other non-API routes → SPA static assets (CSS, JS, images, fonts, etc.)
@@ -4254,10 +4635,29 @@ export default {
         try {
           const res = await fetch('https://images.lpuevents.live/public-content/manifest.json', {
             headers: { Accept: 'application/json' },
+            signal: AbortSignal.timeout(4000),
           });
           let isStale = false;
           if (res.ok) {
-            const manifest = (await res.json()) as any;
+            const manifestText = await res.text();
+            const manifest = JSON.parse(manifestText) as any;
+            const revision = manifest?.active_revision || null;
+            await writeD1Snapshot(env, 'manifest.json', manifestText, revision);
+
+            // Warm D1 backup with core snapshot sections so R2 outages never fall back to Supabase
+            for (const section of ['homepage', 'categories', 'events_catalogue'] as const) {
+              const fileEntry = manifest?.files?.[section];
+              if (fileEntry) {
+                await fetchR2JsonWithD1Backup(
+                  env,
+                  ctx,
+                  resolveSnapshotFilePath(String(fileEntry)),
+                  `section:${section}`,
+                  revision
+                );
+              }
+            }
+
             const publishedAt = manifest?.published_at ? new Date(manifest.published_at).getTime() : 0;
             const ageMs = Date.now() - publishedAt;
             if (ageMs > 15 * 60 * 1000) {

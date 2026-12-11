@@ -35,7 +35,6 @@
     <link rel="manifest" href="/site.webmanifest" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <meta name="theme-color" content="#f7f9fc" />
-    <link rel="preload" as="image" type="image/webp" href="/lpu-events-campus-glass-background.webp" fetchpriority="low" />
 
     <!-- Default Theme Initialization (Light Mode Default) -->
     <script>
@@ -162,9 +161,7 @@
         position: absolute;
         inset: 0;
         background: radial-gradient(circle at 35% 50%, rgba(30, 41, 59, 0.14) 0%, rgba(30, 41, 59, 0) 60%), radial-gradient(circle at 65% 50%, rgba(251, 146, 60, 0.18) 0%, rgba(251, 146, 60, 0) 60%), rgba(250, 248, 245, 0.98);
-        backdrop-filter: blur(10px);
-        -webkit-backdrop-filter: blur(10px);
-        transition: opacity 0.38s cubic-bezier(0.22, 1, 0.36, 1), backdrop-filter 0.38s ease, -webkit-backdrop-filter 0.38s ease;
+        transition: opacity 0.38s cubic-bezier(0.22, 1, 0.36, 1);
       }
       .dark #lpu-startup-backdrop, html.dark #lpu-startup-backdrop {
         background: radial-gradient(circle at 35% 50%, rgba(30, 41, 59, 0.38) 0%, rgba(30, 41, 59, 0) 60%), radial-gradient(circle at 65% 50%, rgba(234, 88, 12, 0.28) 0%, rgba(234, 88, 12, 0) 60%), rgba(10, 12, 16, 0.98);
@@ -318,8 +315,6 @@
     <link rel="dns-prefetch" href="https://images.lpuevents.live" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link rel="preconnect" href="https://tbehdigakmuoqchaaawr.supabase.co" crossorigin />
-    <link rel="dns-prefetch" href="https://tbehdigakmuoqchaaawr.supabase.co" />
     <link rel="preconnect" href="https://lpuevents.live" crossorigin />
     <link rel="dns-prefetch" href="https://lpuevents.live" />
 
@@ -614,7 +609,7 @@
 
         var startTime = Date.now();
         var MIN_VISUAL_MS = 0;         // Zero visual lock - dismiss instantly when critical content is ready
-        var MAX_SAFETY_MS = 1000;      // Hard safety timeout before forcing handoff
+        var MAX_SAFETY_MS = 1800;      // Safety timeout allowing fast first-visit data before forcing handoff
         var isCriticalReady = false;
         var isHandoffStarted = false;
         var handoffAttempts = 0;
@@ -657,10 +652,8 @@
             container.style.transform = 'scale(0.95)';
           }
           if (backdrop) {
-            backdrop.style.transition = 'opacity 0.25s ease, backdrop-filter 0.25s ease, -webkit-backdrop-filter 0.25s ease';
+            backdrop.style.transition = 'opacity 0.25s ease';
             backdrop.style.opacity = '0';
-            backdrop.style.backdropFilter = 'blur(0px)';
-            backdrop.style.webkitBackdropFilter = 'blur(0px)';
           }
 
           setTimeout(function() {
@@ -743,13 +736,11 @@
           container.style.transition = 'transform 0.56s cubic-bezier(0.22, 1, 0.36, 1)';
           container.style.transform = 'translate(' + deltaX + 'px, ' + deltaY + 'px) scale(' + targetScale + ')';
 
-          // Fade out blur backdrop as logo approaches docked position (starts 180ms into flight)
+          // Fade out backdrop as logo approaches docked position (starts 180ms into flight)
           setTimeout(function() {
             if (backdrop) {
-              backdrop.style.transition = 'opacity 0.38s cubic-bezier(0.22, 1, 0.36, 1), backdrop-filter 0.38s ease, -webkit-backdrop-filter 0.38s ease';
+              backdrop.style.transition = 'opacity 0.38s cubic-bezier(0.22, 1, 0.36, 1)';
               backdrop.style.opacity = '0';
-              backdrop.style.backdropFilter = 'blur(0px)';
-              backdrop.style.webkitBackdropFilter = 'blur(0px)';
             }
           }, 180);
 

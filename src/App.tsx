@@ -5,6 +5,7 @@ import { EventGrid } from "./components/EventGrid";
 import { Footer } from "./components/Footer";
 import { MaintenanceView } from "./components/MaintenanceView";
 import { SplashScreen } from "./components/SplashScreen";
+import { GlassLoadingScreen } from "./components/GlassLoadingScreen";
 
 import { CategoryFilter } from "./components/CategoryFilter";
 import { HappeningTodaySlider } from "./components/HappeningTodaySlider";
@@ -15,7 +16,6 @@ const PrivacyPolicyView = lazy(() => import("./components/PrivacyPolicyView").th
 const TermsOfServiceView = lazy(() => import("./components/TermsOfServiceView").then(m => ({ default: m.TermsOfServiceView })));
 const ContactUsView = lazy(() => import("./components/ContactUsView").then(m => ({ default: m.ContactUsView })));
 import { OFFICIAL_PLATFORM_CATEGORIES } from "./utils/categories";
-import { lpuClient } from "./supabase";
 import { searchEventsClientSide } from "./shared/clientSearch";
 import {
   CategoryFeedItem,
@@ -532,46 +532,10 @@ export default function App() {
   ]);
 
   // Load all homepage data (categories, carousel, featured, trending, settings, live events).
-  // Supports forceFresh to revalidate with Cloudflare Edge via HTTP ETag / 304 Not Modified.
+  // Prioritize immediate first paint from __PREFETCHED_HOMEPAGE__ or homepageSnapshot,
+  // then hydrate the full searchable catalogue in the background.
   const loadAllData = useCallback(async (forceFresh = false) => {
-    try {
-      let bundle: any = null;
-      let error: any = null;
-      let catalogueEvents: EventFeedItem[] | null = null;
-
-      if (forceFresh) {
-        publicSnapshotClient.invalidate();
-      }
-
-      try {
-        const { homepage: homepageSnapshot, catalogue: catalogueSnapshot } =
-          await publicSnapshotClient.getHomepageAndCatalogueSnapshots(forceFresh);
-        if (
-          homepageSnapshot &&
-          catalogueSnapshot
-        ) {
-          bundle = homepageSnapshot;
-          catalogueEvents = catalogueSnapshot.map(catalogueEventToFeedItem);
-        }
-      } catch (snapshotError) {
-        reportHandledError(snapshotError, { source: 'StudentApp:loadAllData:snapshot' });
-      }
-
-      if (!bundle) {
-        const edgeResult = await lpuClient.fetchHomepageBundle(forceFresh);
-        bundle = edgeResult.data;
-        error = edgeResult.error;
-      }
-      if (error || !bundle) {
-        if (error?.code === 'MAINTENANCE_WARMING' || error?.status === 503) {
-          setIsMaintenanceWarming(true);
-          return;
-        }
-        console.error("Failed to load homepage bundle:", error);
-        reportHandledError(error, { source: 'StudentApp:loadAllData:homepage_bundle' });
-        return;
-      }
-
+    const applyBundleData = (bundle: any, catalogueEvents: EventFeedItem[] | null = null) => {
       setIsMaintenanceWarming(false);
 
       // Categories
@@ -699,7 +663,7 @@ export default function App() {
           }
           return validLive;
         });
-        // Enrich catalogue events with full descriptions & content sections from bundle.events
+
         const richEventsMap = new Map<string, any>();
         if (Array.isArray(bundle.events)) {
           bundle.events.forEach((e: any) => {
@@ -729,6 +693,87 @@ export default function App() {
           return canonicalEvents;
         });
         setEventsLoading(false);
+      }
+    };
+
+    try {
+      let bundle: any = null;
+      let error: any = null;
+
+      if (forceFresh) {
+        publicSnapshotClient.invalidate();
+      }
+
+      // 1. Fast path: consume parallel prefetch started in index.html if already available
+      if (!forceFresh && typeof window !== 'undefined' && (window as any).__PREFETCHED_HOMEPAGE__) {
+        try {
+          const pre = await (window as any).__PREFETCHED_HOMEPAGE__;
+          (window as any).__PREFETCHED_HOMEPAGE__ = null;
+          const preData = pre?.data ?? pre;
+          if (preData && (Array.isArray(preData.events) || Array.isArray(preData.carousel))) {
+            bundle = preData;
+            if (pre?.etag) {
+              persistentCache.set(HOMEPAGE_CACHE_KEY, preData, 300_000, pre.etag);
+            }
+          }
+        } catch { }
+      }
+
+      // 2. Primary R2 Snapshot path (homepage only — do NOT block first paint on full catalogue)
+      if (!bundle) {
+        try {
+          const homepageSnapshot = await publicSnapshotClient.getHomepageSnapshot();
+          if (homepageSnapshot) {
+            bundle = homepageSnapshot;
+          }
+        } catch (snapshotError) {
+          reportHandledError(snapshotError, { source: 'StudentApp:loadAllData:snapshot' });
+        }
+      }
+
+      // 3. Lazy Edge/Supabase fallback only if both prefetch and R2 snapshot failed
+      if (!bundle) {
+        const { lpuClient } = await import("./supabase");
+        const edgeResult = await lpuClient.fetchHomepageBundle(forceFresh);
+        bundle = edgeResult.data;
+        error = edgeResult.error;
+      }
+
+      if (error || !bundle) {
+        if (error?.code === 'MAINTENANCE_WARMING' || error?.status === 503) {
+          setIsMaintenanceWarming(true);
+          return;
+        }
+        console.error("Failed to load homepage bundle:", error);
+        reportHandledError(error, { source: 'StudentApp:loadAllData:homepage_bundle' });
+        return;
+      }
+
+      // Render homepage immediately without waiting for the full searchable catalogue
+      applyBundleData(bundle, null);
+      setAppLoading(false);
+      if (typeof window !== 'undefined') {
+        (window as any).__LPU_STARTUP__?.notifyCriticalReady();
+      }
+
+      // Hydrate full searchable catalogue in the background after critical render
+      publicSnapshotClient.getEventsCatalogueSnapshot()
+        .then((catalogueSnapshot) => {
+          if (catalogueSnapshot && catalogueSnapshot.length > 0) {
+            const catalogueEvents = catalogueSnapshot.map(catalogueEventToFeedItem);
+            applyBundleData(bundle, catalogueEvents);
+          }
+        })
+        .catch(() => { /* non-fatal background enrichment */ });
+
+      // Preload EventDetailsView chunk on idle so clicking any event card opens with 0ms chunk delay
+      if (typeof window !== 'undefined') {
+        const preloadDetails = () => { import("./components/EventDetailsView").catch(() => {}); };
+        if ('requestIdleCallback' in window) {
+          (window as any).requestIdleCallback(preloadDetails, { timeout: 2500 });
+        } else {
+          setTimeout(preloadDetails, 1000);
+        }
       }
     } catch (err) {
       console.error("Failed to load homepage data:", err);
@@ -809,74 +854,101 @@ export default function App() {
     }
   }, [currentView, loadAllData]);
 
-  // Realtime synchronization across Supabase Postgres CDC, Realtime Broadcast, and Storage events
+  // Realtime synchronization across tabs, wake-up/reconnect, and jittered edge version polling
   useEffect(() => {
-    const handleSync = () => {
+    let syncChannel: BroadcastChannel | null = null;
+    try {
+      syncChannel = new BroadcastChannel('lpu-events-sync');
+    } catch { }
+
+    const handleSync = (broadcast = false, revision?: string | null) => {
       publicSnapshotClient.invalidate();
-      lpuClient.invalidateClientCache('public:');
+      import('./supabase').then(({ lpuClient }) => lpuClient.invalidateClientCache('public:')).catch(() => {});
       if (currentView === 'home') {
         loadAllData(true);
         fetchUpcomingEvents(true);
+      }
+      if (broadcast && syncChannel) {
+        try {
+          syncChannel.postMessage({ type: 'REVISION_UPDATED', revision: revision || null });
+        } catch { }
+      }
+    };
+
+    let lastHandshakeCheckAt = Date.now();
+    const checkForUpdates = async () => {
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') {
+        return;
+      }
+      lastHandshakeCheckAt = Date.now();
+      try {
+        const handshake = await publicSnapshotClient.executeVersionHandshake();
+        if (handshake.status === 'UPDATED') {
+          handleSync(true, handshake.activeRevision);
+        }
+      } catch {
+        // Non-blocking background polling
       }
     };
 
     // Cross-tab storage sync (same origin) & local cache invalidation
     const handleStorage = (e: StorageEvent) => {
-      if (e.key === 'lpu_cache_bust') handleSync();
+      if (e.key === 'lpu_cache_bust') handleSync(false);
     };
 
-    const handleFocus = () => {
-      if (document.visibilityState === 'visible') {
-        handleSync();
-      }
-    };
-
-    window.addEventListener('storage', handleStorage);
-    window.addEventListener('lpu:cache-invalidated', handleSync);
-    window.addEventListener('focus', handleFocus);
-    document.addEventListener('visibilitychange', handleFocus);
-
-    // Instant cross-tab broadcast channel synchronization
-    let devBc: BroadcastChannel | null = null;
-    try {
-      devBc = new BroadcastChannel('lpu-events-dev-sync');
-      devBc.onmessage = () => handleSync();
-    } catch { }
-
-    // Instant local dev synchronization via Vite HMR WebSocket
-    if (import.meta.hot) {
-      import.meta.hot.on('lpu:cache-invalidate', handleSync);
-    }
-
-    // Periodic lightweight background version handshake to auto-detect Super Admin changes without reload
-    const backgroundHandshakeTimer = setInterval(async () => {
+    // Debounced wake-up & network reconnect sync (10s cooldown prevents burst checks on mobile)
+    const handleWakeOrReconnect = () => {
       if (typeof document !== 'undefined' && document.visibilityState !== 'visible') {
         return;
       }
-      try {
-        const manifest = await publicSnapshotClient.getManifest();
-        const currentRev = manifest?.revision || manifest?.active_revision || null;
-        if (!currentRev) return;
-        const handshake = await publicSnapshotClient.executeVersionHandshake(currentRev);
-        if (handshake.status === 'UPDATED') {
-          handleSync();
-        }
-      } catch {
-        // Non-blocking background polling
+      if (Date.now() - lastHandshakeCheckAt < 10_000) {
+        return;
       }
-    }, 30_000);
+      void checkForUpdates();
+    };
+
+    const handleCacheInvalidatedEvent = () => handleSync(false);
+
+    window.addEventListener('storage', handleStorage);
+    window.addEventListener('lpu:cache-invalidated', handleCacheInvalidatedEvent);
+    window.addEventListener('online', handleWakeOrReconnect);
+    document.addEventListener('visibilitychange', handleWakeOrReconnect);
+
+    if (syncChannel) {
+      syncChannel.onmessage = () => handleSync(false);
+    }
+
+    // Instant local dev synchronization via Vite HMR WebSocket
+    const handleDevInvalidate = () => handleSync(false);
+    if (import.meta.hot) {
+      import.meta.hot.on('lpu:cache-invalidate', handleDevInvalidate);
+    }
+
+    // Jittered background version handshake (30-40s) to auto-detect updates without thundering herd
+    let handshakeTimeout: ReturnType<typeof setTimeout> | null = null;
+    let isDisposed = false;
+    const scheduleNextPoll = () => {
+      if (isDisposed) return;
+      const jitterMs = 30_000 + Math.floor(Math.random() * 10_000);
+      handshakeTimeout = setTimeout(async () => {
+        await checkForUpdates();
+        scheduleNextPoll();
+      }, jitterMs);
+    };
+    scheduleNextPoll();
 
     return () => {
-      clearInterval(backgroundHandshakeTimer);
+      isDisposed = true;
+      if (handshakeTimeout) clearTimeout(handshakeTimeout);
       window.removeEventListener('storage', handleStorage);
-      window.removeEventListener('lpu:cache-invalidated', handleSync);
-      window.removeEventListener('focus', handleFocus);
-      document.removeEventListener('visibilitychange', handleFocus);
-      if (devBc) {
-        devBc.close();
+      window.removeEventListener('lpu:cache-invalidated', handleCacheInvalidatedEvent);
+      window.removeEventListener('online', handleWakeOrReconnect);
+      document.removeEventListener('visibilitychange', handleWakeOrReconnect);
+      if (syncChannel) {
+        syncChannel.close();
       }
       if (import.meta.hot) {
-        import.meta.hot.off('lpu:cache-invalidate', handleSync);
+        import.meta.hot.off('lpu:cache-invalidate', handleDevInvalidate);
       }
     };
   }, [loadAllData, fetchUpcomingEvents, currentView]);
@@ -1185,8 +1257,10 @@ export default function App() {
     return (
       <MaintenanceView
         onRetry={() => {
-          lpuClient.invalidateClientCache();
-          window.location.reload();
+          import('./supabase')
+            .then(({ lpuClient }) => lpuClient.invalidateClientCache())
+            .catch(() => {})
+            .finally(() => window.location.reload());
         }}
         message={platformMaintenance.message}
         description={platformMaintenance.description}
@@ -1344,61 +1418,19 @@ export default function App() {
                   />
                 ) : (
                   <>
-                    {/* If user is actively searching, hide top modules gracefully via CSS rather than unmounting */}
-                    <div className={searchQuery.trim().length >= 2 ? "hidden" : "contents"}>
-                      {/* Top Hero Carousel */}
-                      <HeroCarousel
-                        carouselItems={carouselSlides}
-                        allEvents={allAvailableEvents}
-                        onSelectEvent={handleSelectEvent}
-                      />
+                    {appLoading && searchQuery.trim().length < 2 ? (
+                      <GlassLoadingScreen />
+                    ) : (
+                      <>
+                        {/* If user is actively searching, hide top modules gracefully via CSS rather than unmounting */}
+                        <div className={searchQuery.trim().length >= 2 ? "hidden" : "contents"}>
+                          {/* Top Hero Carousel */}
+                          <HeroCarousel
+                            carouselItems={carouselSlides}
+                            allEvents={allAvailableEvents}
+                            onSelectEvent={handleSelectEvent}
+                          />
 
-                      {/* Lower Content: Skeletons during initial load, otherwise live modules */}
-                      {appLoading ? (
-                        <div className="w-full space-y-6 sm:space-y-10 mt-2 sm:mt-4">
-                          {/* Happening Today Skeleton */}
-                          <div className="w-full">
-                            <div className="flex items-center justify-between mb-4">
-                              <div className="h-6 w-32 rounded-md skeleton-base" />
-                              <div className="h-8 w-20 rounded-full skeleton-base" />
-                            </div>
-                            <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-4">
-                              {Array.from({ length: 4 }).map((_, i) => (
-                                <div key={i} className="h-[180px] rounded-[20px] skeleton-base" />
-                              ))}
-                            </div>
-                          </div>
-
-                          {/* Categories Skeleton */}
-                          <div className="w-full">
-                            <div className="flex items-center justify-between mb-4">
-                              <div className="h-6 w-24 rounded-md skeleton-base" />
-                              <div className="h-8 w-20 rounded-full skeleton-base" />
-                            </div>
-                            <div className="flex gap-2 overflow-x-auto pb-2">
-                              {Array.from({ length: 8 }).map((_, i) => (
-                                <div key={i} className="h-8 w-20 rounded-full skeleton-base flex-shrink-0" />
-                              ))}
-                            </div>
-                          </div>
-
-                          {/* Event Grid Skeleton */}
-                          <div className="w-full">
-                            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4.5 sm:gap-6 lg:gap-8">
-                              {Array.from({ length: 6 }).map((_, i) => (
-                                <div key={i} className="flex flex-col h-full rounded-[26px] sm:rounded-[28px] glass-panel overflow-hidden border border-white/90 dark:border-white/5 shadow-md max-w-[390px] sm:max-w-none mx-auto w-full">
-                                  <div className="w-full aspect-[16/9] bg-gray-200/70 dark:bg-white/5 skeleton-base" />
-                                  <div className="p-3.5 sm:p-5 flex flex-col flex-1 space-y-3">
-                                    <div className="h-4 w-20 rounded-md skeleton-base" />
-                                    <div className="h-6 w-3/4 rounded-md skeleton-base" />
-                                  </div>
-                                </div>
-                              ))}
-                            </div>
-                          </div>
-                        </div>
-                      ) : (
-                        <>
                           {/* Happening Today Slider */}
                           <HappeningTodaySlider
                             events={happeningTodayEvents}
@@ -1424,50 +1456,50 @@ export default function App() {
                               onSelectTrending={handleSelectTrending}
                             />
                           </div>
-                        </>
-                      )}
-                    </div>
+                        </div>
 
-                    {/* Event hub upcoming grid / Search Results Grid */}
-                    <div id="events" className="scroll-mt-24">
-                      <EventGrid
-                        events={displayedEvents}
-                        loading={isSearching ? false : eventsLoading}
-                        onResetFilters={handleResetFilters}
-                        onSelectEvent={handleSelectEvent}
-                        title={
-                          isSearching
-                            ? "Search Results"
-                            : isTrendingActive
-                              ? "🔥 Trending Events"
-                              : "Event Hub"
-                        }
-                        searchQuery={searchQuery.trim()}
-                      />
+                        {/* Event hub upcoming grid / Search Results Grid */}
+                        <div id="events" className="scroll-mt-24">
+                          <EventGrid
+                            events={displayedEvents}
+                            loading={isSearching ? false : eventsLoading}
+                            onResetFilters={handleResetFilters}
+                            onSelectEvent={handleSelectEvent}
+                            title={
+                              isSearching
+                                ? "Search Results"
+                                : isTrendingActive
+                                  ? "🔥 Trending Events"
+                                  : "Event Hub"
+                            }
+                            searchQuery={searchQuery.trim()}
+                          />
 
-                      {/* Show More upcoming events */}
-                      {!eventsLoading && (
-                        isSearching
-                          ? filteredEvents.length > visibleEventsCount
-                          : visibleEventsCount < filteredEvents.length
-                      ) && (
-                          <div className="flex justify-center mt-6 sm:mt-8">
-                            <button
-                              type="button"
-                              onClick={() => {
-                                if (isSearching || visibleEventsCount < filteredEvents.length) {
-                                  setVisibleEventsCount(prev => prev + showMoreIncrement);
-                                } else {
-                                  handleLoadMoreEvents();
-                                }
-                              }}
-                              className="glass-pill px-7 sm:px-9 py-3 sm:py-3.5 rounded-xl sm:rounded-2xl font-heading font-black text-xs sm:text-sm text-gray-900 dark:text-gray-100 hover:text-primary hover:border-primary/50 cursor-pointer shadow-lg hover:scale-103 active:scale-95 transition-all touch-target border border-white/95 dark:border-white/10"
-                            >
-                              View More Events
-                            </button>
-                          </div>
-                        )}
-                    </div>
+                          {/* Show More upcoming events */}
+                          {!eventsLoading && (
+                            isSearching
+                              ? filteredEvents.length > visibleEventsCount
+                              : visibleEventsCount < filteredEvents.length
+                          ) && (
+                              <div className="flex justify-center mt-6 sm:mt-8">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    if (isSearching || visibleEventsCount < filteredEvents.length) {
+                                      setVisibleEventsCount(prev => prev + showMoreIncrement);
+                                    } else {
+                                      handleLoadMoreEvents();
+                                    }
+                                  }}
+                                  className="glass-pill px-7 sm:px-9 py-3 sm:py-3.5 rounded-xl sm:rounded-2xl font-heading font-black text-xs sm:text-sm text-gray-900 dark:text-gray-100 hover:text-primary hover:border-primary/50 cursor-pointer shadow-lg hover:scale-103 active:scale-95 transition-all touch-target border border-white/95 dark:border-white/10"
+                                >
+                                  View More Events
+                                </button>
+                              </div>
+                            )}
+                        </div>
+                      </>
+                    )}
                   </>
                 )}
               </Suspense>

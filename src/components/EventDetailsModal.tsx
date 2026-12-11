@@ -1,6 +1,5 @@
 import { useState, useEffect } from "react";
 import { X, Calendar, Clock, MapPin, Users, ShieldAlert, ExternalLink } from "lucide-react";
-import { lpuClient } from "../supabase";
 import { Event, formatEventDateRange, formatEventTimeRange, resolveDefaultEventImage } from "@lpu-events/shared";
 import { getEventImage } from "../utils/images";
 import { ProgressiveImage } from "./ProgressiveImage";
@@ -22,6 +21,7 @@ export const EventDetailsModal = ({ eventId, onClose }: {
       setLoading(true);
       setError(null);
       try {
+        const { lpuClient } = await import("../supabase");
         const { data, error: fetchErr } = await lpuClient.fetchEventDetails(eventId);
         if (fetchErr) {
           setError(fetchErr.message || "Failed to load event details");
@@ -36,7 +36,7 @@ export const EventDetailsModal = ({ eventId, onClose }: {
     };
 
     loadDetails();
-    lpuClient.incrementEventView(eventId).catch(() => {});
+    import("../supabase").then(({ lpuClient }) => lpuClient.incrementEventView(eventId)).catch(() => {});
   }, [eventId]);
 
   if (!eventId) return null;

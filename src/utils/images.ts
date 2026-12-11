@@ -16,8 +16,12 @@ export function getResponsiveImageUrl(url: string, targetWidth?: number): string
 
   // Constrain target width by actual device screen width on client to avoid over-fetching
   const baseTarget = targetWidth ?? (isClient ? Math.min(screenWidth, 1200) : 1080);
-  const effectiveScreenTarget = isClient && screenWidth <= 640 ? Math.min(baseTarget, screenWidth) : baseTarget;
-  const effectiveWidth = Math.round(effectiveScreenTarget * (dpr >= 1.5 ? 1.5 : 1.0));
+  const isMobileViewport = isClient && screenWidth <= 640;
+  const effectiveScreenTarget = isMobileViewport ? Math.min(baseTarget, screenWidth) : baseTarget;
+  // On mobile viewports, keep layout-pixel sizing so mobile/480w WebP variants are actually selected
+  const effectiveWidth = isMobileViewport
+    ? effectiveScreenTarget
+    : Math.round(effectiveScreenTarget * (dpr >= 1.5 ? 1.5 : 1.0));
 
   // 1. Local canonical default images are standalone, deterministic WebP assets — never append phantom suffixes
   if (url.startsWith('/defaults/')) {

@@ -57,6 +57,6 @@ describe('Service Worker manifest.json caching invariants', () => {
   });
 
   it('bumps STATIC_CACHE past lpu-static-v2 to purge frozen manifests', () => {
-    assert.match(swSource, /const STATIC_CACHE = 'lpu-static-v3';/);
+    assert.match(swSource, /const STATIC_CACHE = 'lpu-static-v[3-9]\d*';/);
   });
 });

@@ -12,13 +12,13 @@ import { ProgressiveImage } from "./ProgressiveImage";
 export const EventCardComponent = ({
   event,
   onSelect,
-  idx: _idx = 0,
+  idx = 0,
 }: {
   event: EventFeedItem;
   onSelect: (id: string, name?: string) => void;
   idx?: number;
 }) => {
-  const imageUrl = getEventImage(event, 'event-card', 1080);
+  const imageUrl = getEventImage(event, 'event-card', 480);
   const fallbackUrl = resolveDefaultEventImage(event);
 
   // Format Date: DD/MM/YYYY or DD/MM/YYYY – DD/MM/YYYY (if multi-day)
@@ -51,7 +51,9 @@ export const EventCardComponent = ({
           src={imageUrl}
           fallbackSrc={fallbackUrl}
           alt={event.name}
-          loading="lazy"
+          loading={idx < 3 ? "eager" : "lazy"}
+          fetchPriority={idx < 3 ? "high" : "auto"}
+          decoding="async"
           containerClassName="absolute inset-0 w-full h-full flex items-center justify-center overflow-hidden"
           className="w-full h-full object-cover object-center sm:group-hover:scale-105 sm:transition-transform sm:duration-500 ease-out"
         />
@@ -169,23 +171,23 @@ export const EventCard = React.memo(EventCardComponent);
 
 export const SkeletonCard = React.memo(() => {
   return (
-    <div className="flex flex-col h-full rounded-[26px] sm:rounded-[28px] glass-panel overflow-hidden border border-white/90 dark:border-white/5 shadow-md max-w-[390px] sm:max-w-none mx-auto w-full">
+    <div className="flex flex-col h-full rounded-[26px] sm:rounded-[28px] glass-skeleton-card skeleton-container overflow-hidden max-w-[390px] sm:max-w-none mx-auto w-full">
       {/* Event Cover Image Skeleton */}
-      <div className="w-full aspect-[16/9] bg-gray-200/70 dark:bg-white/5 skeleton-base relative">
-        <div className="absolute bottom-2.5 left-2.5 sm:bottom-3 sm:left-3.5 h-4 w-16 rounded-full bg-gray-300/60 dark:bg-white/10" />
+      <div className="w-full aspect-[16/9] skeleton-base relative overflow-hidden">
+        <div className="absolute bottom-2.5 left-2.5 sm:bottom-3 sm:left-3.5 h-5 w-20 rounded-full bg-white/55 dark:bg-white/12 backdrop-blur-md border border-white/60 dark:border-white/15" />
       </div>
       
       {/* Event Body Skeleton */}
       <div className="p-3.5 sm:p-5 flex flex-col flex-1">
         {/* Event Title Skeleton */}
-        <div className="h-6 sm:h-7 w-4/5 rounded-md skeleton-base mb-2.5 sm:mb-4" />
+        <div className="h-6 sm:h-7 w-4/5 rounded-lg skeleton-base mb-2.5 sm:mb-4" />
         
         {/* Metadata Stack Skeleton */}
         <div className="space-y-2 sm:space-y-3 mb-0 sm:mb-5 mt-auto">
           {/* Date Skeleton */}
           <div className="flex items-center gap-2.5 sm:gap-3">
             <div className="w-8 h-8 sm:w-10 sm:h-10 shrink-0 rounded-full skeleton-base" />
-            <div className="space-y-1">
+            <div className="space-y-1.5">
               <div className="h-2.5 w-12 rounded-md skeleton-base" />
               <div className="h-3.5 w-20 rounded-md skeleton-base" />
             </div>
@@ -194,7 +196,7 @@ export const SkeletonCard = React.memo(() => {
           {/* Schedule Skeleton */}
           <div className="flex items-center gap-2.5 sm:gap-3">
             <div className="w-8 h-8 sm:w-10 sm:h-10 shrink-0 rounded-full skeleton-base" />
-            <div className="space-y-1">
+            <div className="space-y-1.5">
               <div className="h-2.5 w-12 rounded-md skeleton-base" />
               <div className="h-3.5 w-16 rounded-md skeleton-base" />
             </div>
@@ -203,7 +205,7 @@ export const SkeletonCard = React.memo(() => {
           {/* Venue Skeleton */}
           <div className="flex items-center gap-2.5 sm:gap-3">
             <div className="w-8 h-8 sm:w-10 sm:h-10 shrink-0 rounded-full skeleton-base" />
-            <div className="space-y-1 flex-1">
+            <div className="space-y-1.5 flex-1">
               <div className="h-2.5 w-12 rounded-md skeleton-base" />
               <div className="h-3.5 w-24 rounded-md skeleton-base" />
             </div>
@@ -211,7 +213,7 @@ export const SkeletonCard = React.memo(() => {
         </div>
         
         {/* Footer Skeleton */}
-        <div className="flex justify-between items-center pt-3.5 border-t border-white/10 mt-auto">
+        <div className="flex justify-between items-center pt-3.5 border-t border-white/30 dark:border-white/10 mt-auto">
           <div className="h-3.5 w-28 rounded-md skeleton-base" />
           <div className="h-8 w-24 rounded-full skeleton-base" />
         </div>

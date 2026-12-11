@@ -131,7 +131,8 @@ export class SnapshotClient {
 
   /**
    * Fetch latest public content manifest.
-   * Caches in memory for manifestTtlMs (60s) and localStorage.
+   * Always revalidates against the edge on a new page load using conditional requests,
+   * falling back to localStorage only when offline.
    */
   public async getManifest(forceFresh = false): Promise<SnapshotManifest | null> {
     const now = Date.now();
@@ -143,25 +144,25 @@ export class SnapshotClient {
 
     return this._executeSingleFlight(cacheKey, async () => {
       const previousManifest = this._manifestCache?.data || persistentCache.get<SnapshotManifest>(cacheKey, undefined, true);
-      // Check persistent cache on soft miss (only if NOT expired: allowStale = false)
-      if (!forceFresh) {
-        const stored = persistentCache.get<SnapshotManifest>(cacheKey, undefined, false);
-        if (stored) {
-          const validation = validateSnapshotManifest(stored);
-          if (validation.valid) {
-            this._manifestCache = { data: stored, expiresAt: now + this._manifestTtlMs };
-            return stored;
-          }
-        }
+
+      // Fetch canonical public-content/manifest.json (revalidates browser cache without CDN-busting query params)
+      const manifestUrl = this.buildUrl(SNAPSHOT_PATHS.MANIFEST);
+      const knownRevision = previousManifest?.revision || previousManifest?.active_revision || null;
+      const reqHeaders: Record<string, string> = { Accept: 'application/json' };
+      if (knownRevision) {
+        reqHeaders['If-None-Match'] = `"${knownRevision}"`;
       }
 
-      // Fetch from public-content/manifest.json (always revalidate browser cache)
-      const manifestUrl = this.buildUrl(SNAPSHOT_PATHS.MANIFEST) + (forceFresh ? `?t=${Date.now()}` : '');
       try {
         const res = await this._fetch(manifestUrl, {
-          headers: { Accept: 'application/json' },
+          headers: reqHeaders,
           cache: 'no-cache',
         });
+
+        if (res.status === 304 && previousManifest) {
+          this._manifestCache = { data: previousManifest, expiresAt: Date.now() + this._manifestTtlMs };
+          return previousManifest;
+        }
 
         if (res.ok) {
           const json = await res.json();
@@ -170,6 +171,7 @@ export class SnapshotClient {
             if (previousManifest && previousManifest.revision !== json.revision) {
               this._payloadCache.clear();
               this._catalogueCache = null;
+              persistentCache.invalidate('snapshot:payload:');
             }
             this._manifestCache = { data: json, expiresAt: Date.now() + this._manifestTtlMs };
             persistentCache.set(cacheKey, json, this._manifestTtlMs);
@@ -210,12 +212,11 @@ export class SnapshotClient {
       persistentCache.get<SnapshotManifest>('snapshot:manifest')?.revision ||
       persistentCache.get<SnapshotManifest>('snapshot:manifest')?.active_revision ||
       null;
-    const manifestUrl = this.buildUrl(SNAPSHOT_PATHS.MANIFEST) + `?t=${Date.now()}`;
+    const manifestUrl = this.buildUrl(SNAPSHOT_PATHS.MANIFEST);
 
     try {
       const headers: Record<string, string> = {
         Accept: 'application/json',
-        'Cache-Control': 'no-cache',
       };
       if (knownRevision) {
         headers['If-None-Match'] = `"${knownRevision}"`;
@@ -253,9 +254,10 @@ export class SnapshotClient {
             };
           }
 
-          // Revision updated: invalidate memory caches
+          // Revision updated: invalidate memory and stale payload caches
           this._payloadCache.clear();
           this._catalogueCache = null;
+          persistentCache.invalidate('snapshot:payload:');
           return {
             isFresh: false,
             activeRevision: activeRev,

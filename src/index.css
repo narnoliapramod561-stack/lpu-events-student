@@ -1754,36 +1754,233 @@ html.dark body {
   hyphens: none;
 }
 
-/* Lightweight GPU-Composited Skeleton Loading (Zero Repaint / Zero CLS Overhead) */
-@keyframes skeleton-pulse {
-  0%, 100% {
-    opacity: 1;
+/* =========================================================
+   PREMIUM GLASS SKELETON & ACCESSIBLE SPINNER SYSTEM
+   ========================================================= */
+@property --arc-start {
+  syntax: "<angle>";
+  inherits: false;
+  initial-value: 0deg;
+}
+@property --arc-end {
+  syntax: "<angle>";
+  inherits: false;
+  initial-value: 0deg;
+}
+@property --progress-dash-animation {
+  syntax: "*";
+  inherits: false;
+  initial-value: , progress-dash 2.6s ease-in-out infinite;
+}
+
+@keyframes glass-shimmer-sweep {
+  0% {
+    background-position: 200% 0;
   }
-  50% {
-    opacity: 0.45;
+  100% {
+    background-position: -200% 0;
   }
 }
 
+@keyframes progress-spin {
+  to {
+    rotate: 1turn;
+  }
+}
+
+@keyframes progress-dash {
+  from {
+    --arc-start: 0deg;
+    --arc-end: 8deg;
+  }
+  50% {
+    --arc-start: 96deg;
+    --arc-end: 348deg;
+  }
+  to {
+    --arc-start: 360deg;
+    --arc-end: 368deg;
+  }
+}
+
+.skeleton-container {
+  --skeleton-tone: color-mix(in oklab, #94a3b8 16%, rgba(255, 255, 255, 0.42));
+  --skeleton-highlight: color-mix(in oklab, #ffffff 68%, transparent);
+}
+
+.dark .skeleton-container {
+  --skeleton-tone: color-mix(in oklab, #f8fafc 9%, rgba(24, 24, 28, 0.55));
+  --skeleton-highlight: color-mix(in oklab, #ffffff 18%, transparent);
+}
+
 .skeleton-base {
-  background-color: rgba(220, 228, 238, 0.7);
-  animation: skeleton-pulse 1.5s cubic-bezier(0.4, 0, 0.6, 1) infinite;
-  will-change: opacity;
-  contain: strict;
+  --skeleton-tone: color-mix(in oklab, #94a3b8 16%, rgba(255, 255, 255, 0.42));
+  --skeleton-highlight: color-mix(in oklab, #ffffff 68%, transparent);
+  background-color: var(--skeleton-tone);
+  contain: layout style paint;
   transform: translateZ(0);
-  border: 0 !important;
-  box-shadow: none !important;
+  border: 1px solid rgba(255, 255, 255, 0.45);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.55);
   transition: none !important;
 }
 
 .dark .skeleton-base {
-  background-color: rgba(255, 255, 255, 0.07);
-  animation: skeleton-pulse 1.5s cubic-bezier(0.4, 0, 0.6, 1) infinite;
-  will-change: opacity;
-  contain: strict;
+  --skeleton-tone: color-mix(in oklab, #f8fafc 9%, rgba(24, 24, 28, 0.55));
+  --skeleton-highlight: color-mix(in oklab, #ffffff 18%, transparent);
+  background-color: var(--skeleton-tone);
+  contain: layout style paint;
   transform: translateZ(0);
-  border: 0 !important;
-  box-shadow: none !important;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
   transition: none !important;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .skeleton-base {
+    background-image: linear-gradient(
+      110deg,
+      transparent 28%,
+      var(--skeleton-highlight) 50%,
+      transparent 72%
+    );
+    background-size: 220% 100%;
+    background-attachment: fixed;
+    animation: glass-shimmer-sweep 1.8s linear infinite;
+  }
+}
+
+.glass-skeleton-card {
+  background: linear-gradient(
+    165deg,
+    rgba(255, 255, 255, 0.68) 0%,
+    rgba(255, 255, 255, 0.42) 55%,
+    rgba(255, 255, 255, 0.58) 100%
+  );
+  backdrop-filter: blur(18px) saturate(185%);
+  -webkit-backdrop-filter: blur(18px) saturate(185%);
+  border: 1px solid rgba(255, 255, 255, 0.78);
+  box-shadow:
+    0 18px 44px -12px rgba(15, 23, 42, 0.08),
+    0 4px 14px -2px rgba(15, 23, 42, 0.04),
+    inset 0 1px 1px rgba(255, 255, 255, 0.85);
+  position: relative;
+  isolation: isolate;
+  contain: layout style;
+  transform: translateZ(0);
+}
+
+.dark .glass-skeleton-card {
+  background: linear-gradient(
+    165deg,
+    rgba(36, 36, 42, 0.72) 0%,
+    rgba(22, 22, 27, 0.62) 55%,
+    rgba(30, 30, 36, 0.72) 100%
+  );
+  backdrop-filter: blur(18px) saturate(175%);
+  -webkit-backdrop-filter: blur(18px) saturate(175%);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  box-shadow:
+    0 22px 52px -12px rgba(0, 0, 0, 0.52),
+    0 4px 16px -2px rgba(0, 0, 0, 0.28),
+    inset 0 1px 1px rgba(255, 255, 255, 0.14);
+}
+
+/* Native <progress> Indeterminate Glass Spinner */
+progress.loading-spinner:indeterminate::-webkit-progress-bar {
+  display: none;
+  background: none;
+}
+progress.loading-spinner:indeterminate::-webkit-progress-value {
+  display: none;
+  background: none;
+}
+progress.loading-spinner:indeterminate::-moz-progress-bar {
+  display: none;
+  background: none;
+}
+progress.loading-spinner:indeterminate::slider-fill {
+  display: none;
+  background: none;
+}
+
+progress.loading-spinner:indeterminate {
+  --_from: calc(90deg + var(--arc-start, 0deg));
+  --_to: calc(90deg + var(--arc-end, 158deg));
+  --size: 26px;
+  --thickness: 2.5px;
+  --spinner-color: #ff6b00;
+  --track-color: rgba(15, 23, 42, 0.10);
+  --spinner-duration: 1.35s;
+  --_used-spinner-duration: var(--spinner-duration);
+
+  position: relative;
+  width: var(--size);
+  height: var(--size);
+  flex-shrink: 0;
+  border-radius: 50%;
+  appearance: none;
+  -webkit-appearance: none;
+  background: conic-gradient(
+      from var(--_from),
+      var(--spinner-color) calc(var(--_to) - var(--_from)),
+      transparent 0
+    )
+    var(--track-color);
+
+  @supports (background-clip: border-area) {
+    background-clip: border-area;
+    border: var(--thickness) solid transparent;
+    background-origin: border-box;
+  }
+
+  @supports not (background-clip: border-area) {
+    --clip-boundary: calc(100% - var(--thickness));
+    -webkit-mask-image: radial-gradient(
+      farthest-side,
+      transparent var(--clip-boundary),
+      black var(--clip-boundary)
+    );
+    mask-image: radial-gradient(
+      farthest-side,
+      transparent var(--clip-boundary),
+      black var(--clip-boundary)
+    );
+    border: 0;
+  }
+
+  animation:
+    progress-spin var(--_used-spinner-duration) linear infinite
+    var(--progress-dash-animation, );
+}
+
+.dark progress.loading-spinner:indeterminate {
+  --spinner-color: #ff8533;
+  --track-color: rgba(255, 255, 255, 0.14);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  progress.loading-spinner:indeterminate {
+    --_used-spinner-duration: 6s;
+    --progress-dash-animation: ;
+    --arc-end: 158deg;
+  }
+}
+
+@media (forced-colors: active) {
+  .skeleton-container,
+  .skeleton-base {
+    --skeleton-tone: GrayText;
+    --skeleton-highlight: GrayText;
+  }
+  .skeleton-base {
+    forced-color-adjust: none;
+    background-image: none;
+  }
+  progress.loading-spinner:indeterminate {
+    forced-color-adjust: none;
+    --spinner-color: CanvasText;
+    --track-color: Canvas;
+  }
 }
 
 /* GPU-Composited Ping Animation (Zero Non-Composited Border/Color Repaints) */

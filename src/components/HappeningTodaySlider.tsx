@@ -150,7 +150,7 @@ export const HappeningTodaySliderComponent = ({
         eventId: evt.id,
         title: evt.name,
         description: evt.description,
-        image: getEventImage(evt, "event-card", 800),
+        image: getEventImage(evt, "event-card", 480),
         fallbackImage: resolveDefaultEventImage(evt),
         badge: "Happening Today",
         category: evt.categories?.name,

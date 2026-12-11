@@ -16,7 +16,6 @@ import {
   X
 } from "lucide-react";
 import { motion, AnimatePresence } from "framer-motion";
-import { lpuClient } from "../supabase";
 import { 
   EventFeedItem, 
   trackEvent, 
@@ -24,6 +23,8 @@ import {
   getStudentEventUrl,
   createEventSlug,
   slugify,
+  extractEventId,
+  SnapshotClient,
   generateQrDataUrl,
   formatEventDateRange,
   formatEventTimeRange,
@@ -35,6 +36,8 @@ import { getEventImage } from "../utils/images";
 import { ProgressiveImage } from "./ProgressiveImage";
 import { ShareModal } from "./ShareModal";
 import { BookingDisclaimerModal } from "./BookingDisclaimerModal";
+
+const detailSnapshotClient = new SnapshotClient();
 
 interface EventDetailsViewProps {
   eventId: string;
@@ -124,7 +127,7 @@ export const EventDetailsViewComponent: React.FC<EventDetailsViewProps> = ({
   }, [event?.id, event?.name]);
 
   useEffect(() => {
-    if (!event?.id) return;
+    if (!qrModalOpen || !event?.id || qrDataUrl) return;
     let isMounted = true;
     const canonicalUrl = getStudentEventUrl(event.id, event.name);
     generateQrDataUrl(canonicalUrl, { width: 360, margin: 2 })
@@ -138,7 +141,7 @@ export const EventDetailsViewComponent: React.FC<EventDetailsViewProps> = ({
     return () => {
       isMounted = false;
     };
-  }, [event?.id, event?.name]);
+  }, [qrModalOpen, event?.id, event?.name, qrDataUrl]);
 
   useEffect(() => {
     window.scrollTo({ top: 0, left: 0, behavior: "instant" });
@@ -149,11 +152,35 @@ export const EventDetailsViewComponent: React.FC<EventDetailsViewProps> = ({
     let isMounted = true;
 
     const loadDetails = async () => {
+      const hasRichSections = Boolean(
+        initialEvent &&
+        Array.isArray((initialEvent as any).event_content_sections) &&
+        (initialEvent as any).event_content_sections.length > 0
+      );
       if (!initialEvent) setLoading(true);
-      setDetailsLoading(true);
+      setDetailsLoading(!hasRichSections);
       setError(null);
       try {
-        const { data, error: fetchErr } = await lpuClient.fetchEventDetails(eventId);
+        // 1. Fast R2 Snapshot path (zero vendor-supabase download)
+        const extractedUuid = extractEventId(eventId.trim()) || initialEvent?.id || '';
+        const isUuid = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(extractedUuid);
+        let data: any = null;
+        let fetchErr: any = null;
+
+        if (isUuid) {
+          try {
+            data = await detailSnapshotClient.getEventDetailSnapshot(extractedUuid);
+          } catch { }
+        }
+
+        // 2. Fallback to Edge API / Supabase client only if R2 snapshot is unavailable
+        if (!data) {
+          const { lpuClient } = await import("../supabase");
+          const res = await lpuClient.fetchEventDetails(eventId);
+          data = res.data;
+          fetchErr = res.error;
+        }
+
         if (!isMounted) return;
         if (fetchErr) {
           if (!initialEvent) setError(fetchErr.message || "Failed to load event details");
@@ -193,7 +220,7 @@ export const EventDetailsViewComponent: React.FC<EventDetailsViewProps> = ({
     loadDetails();
 
     // Trigger deduplicated atomic view increment in background (zero database stress)
-    lpuClient.incrementEventView(eventId).catch(() => {});
+    import("../supabase").then(({ lpuClient }) => lpuClient.incrementEventView(eventId)).catch(() => {});
 
     return () => {
       isMounted = false;
@@ -785,8 +812,10 @@ export const EventDetailsViewComponent: React.FC<EventDetailsViewProps> = ({
           className="w-full h-full object-contain object-center relative z-10"
           containerClassName="absolute inset-0 w-full h-full flex items-center justify-center overflow-hidden"
           src={getEventImage(event, "event-banner", 1440)}
+          lowResSrc={getEventImage(event, "event-card", 480)}
           fallbackSrc={resolveDefaultEventImage(event)}
           alt={`${event.name} event banner — Lovely Professional University`}
+          loading="eager"
           fetchPriority="high"
         />
 
